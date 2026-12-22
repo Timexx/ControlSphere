@@ -120,14 +120,16 @@ describe('ConnectionRegistry', () => {
       expect(registry.getTerminalOwner('sb')).toBe(b)
     })
 
-    it('deleteMachine drops that machine\'s sessions and commands', () => {
+    it('deleteMachine keeps sessions and commands for a reconnect', () => {
+      registry.setMachine('m1', fakeSocket(), ['cancel_command'])
       registry.setTerminalSession('s1', 'm1', fakeSocket())
-      registry.setCommandSession('c1', 'm1')
-      registry.setCommandSession('c2', 'm2')
+      registry.commands.track({ commandId: 'c1', machineId: 'm1', kind: 'web' })
+      expect(registry.supports('m1', 'cancel_command')).toBe(true)
       registry.deleteMachine('m1')
-      expect(registry.getTerminalSession('s1')).toBeUndefined()
-      expect(registry.getCommandMachine('c1')).toBeUndefined()
-      expect(registry.getCommandMachine('c2')).toBe('m2')
+      expect(registry.isConnected('m1')).toBe(false)
+      expect(registry.supports('m1', 'cancel_command')).toBe(false)
+      expect(registry.getTerminalSession('s1')).toBe('m1')
+      expect(registry.commands.get('c1')?.machineId).toBe('m1')
     })
   })
 
@@ -142,13 +144,6 @@ describe('ConnectionRegistry', () => {
       registry.setMachine('m1', s2)
       expect(registry.isCurrentMachineSocket('m1', s1)).toBe(false)
       expect(registry.isCurrentMachineSocket('m1', s2)).toBe(true)
-    })
-
-    it('getCommandMachine returns the registered machine', () => {
-      registry.setCommandSession('c1', 'm1')
-      expect(registry.getCommandMachine('c1')).toBe('m1')
-      registry.clearCommand('c1')
-      expect(registry.getCommandMachine('c1')).toBeUndefined()
     })
   })
 

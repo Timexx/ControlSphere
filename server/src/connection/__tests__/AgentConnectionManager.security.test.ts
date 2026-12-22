@@ -4,8 +4,8 @@ import crypto from 'crypto'
 
 vi.mock('../../lib/orchestrator', () => ({
   orchestrator: {
-    handleAgentDisconnect: vi.fn().mockResolvedValue(undefined),
-    handleCommandOutput: vi.fn().mockResolvedValue(undefined),
+    handleOutput: vi.fn(),
+    handleFinished: vi.fn().mockResolvedValue(undefined),
   },
 }))
 vi.mock('../../lib/realtime-events', async () => {
@@ -16,6 +16,7 @@ vi.mock('../../lib/state-cache', () => ({
   stateCache: {
     setOffline: vi.fn(),
     upsertMachine: vi.fn(),
+    getMachine: vi.fn().mockReturnValue({ status: 'online' }),
     updateMachineStatus: vi.fn(),
     updateMetric: vi.fn(),
     updatePorts: vi.fn(),
@@ -114,7 +115,8 @@ describe('AgentConnectionManager security', () => {
     send(ws, { type: 'command_response', commandId: 'c1', machineId: 'victim', output: 'x', exitCode: 0, completed: true })
     await flush()
     expect(broadcast).not.toHaveBeenCalled()
-    expect(orchestrator.handleCommandOutput).not.toHaveBeenCalled()
+    expect(orchestrator.handleOutput).not.toHaveBeenCalled()
+    expect(orchestrator.handleFinished).not.toHaveBeenCalled()
   })
 
   it('(b) binds the socket on register with matching secretKeyHash and replies registered', async () => {
@@ -242,7 +244,6 @@ describe('AgentConnectionManager security', () => {
 
     const offlineCalls = prisma.machine.update.mock.calls.filter((c: any[]) => c[0].data?.status === 'offline')
     expect(offlineCalls).toHaveLength(0)
-    expect(orchestrator.handleAgentDisconnect).not.toHaveBeenCalled()
     expect(registry.getMachine('m1')).toBe(wsNew)
     expect(broadcast).not.toHaveBeenCalledWith(expect.objectContaining({ status: 'offline' }))
   })
@@ -301,27 +302,37 @@ describe('AgentConnectionManager security', () => {
     const ws = connect()
     send(ws, registerMsg())
     await flush()
-    registry.setCommandSession('c1', 'm2')
+    registry.commands.track({ commandId: 'c1', machineId: 'm2', kind: 'job' })
 
     send(ws, { type: 'command_response', commandId: 'c1', output: 'pwned', exitCode: 0, completed: true })
     await flush()
 
     expect(broadcast).not.toHaveBeenCalledWith(expect.objectContaining({ commandId: 'c1' }))
-    expect(orchestrator.handleCommandOutput).not.toHaveBeenCalled()
-    expect(registry.getCommandMachine('c1')).toBe('m2')
+    expect(orchestrator.handleOutput).not.toHaveBeenCalled()
+    expect(orchestrator.handleFinished).not.toHaveBeenCalled()
+    expect(registry.commands.get('c1')?.machineId).toBe('m2')
   })
 
   it('(g) command_response for the agent\'s own command is processed', async () => {
     const ws = connect()
     send(ws, registerMsg())
     await flush()
-    registry.setCommandSession('c2', 'm1')
+    registry.commands.track({ commandId: 'c2', machineId: 'm1', kind: 'web' })
+    registry.commands.track({ commandId: 'e1', machineId: 'm1', kind: 'job' })
 
     send(ws, { type: 'command_response', commandId: 'c2', output: 'ok', exitCode: 0, completed: true })
     await flush()
 
     expect(broadcast).toHaveBeenCalledWith(expect.objectContaining({ type: 'command_output', machineId: 'm1', commandId: 'c2' }))
-    expect(orchestrator.handleCommandOutput).toHaveBeenCalled()
-    expect(registry.getCommandMachine('c2')).toBeUndefined()
+    expect(broadcast).toHaveBeenCalledWith(expect.objectContaining({ type: 'command_completed', commandId: 'c2', exitCode: 0 }))
+    expect(orchestrator.handleOutput).not.toHaveBeenCalled()
+    expect(registry.commands.get('c2')).toBeUndefined()
+
+    broadcast.mockClear()
+    send(ws, { type: 'command_response', commandId: 'e1', output: 'job', exitCode: 3, completed: true })
+    await flush()
+    expect(orchestrator.handleOutput).toHaveBeenCalledWith('e1', 'job')
+    expect(orchestrator.handleFinished).toHaveBeenCalledWith('e1', 3, undefined)
+    expect(broadcast).not.toHaveBeenCalled()
   })
 })

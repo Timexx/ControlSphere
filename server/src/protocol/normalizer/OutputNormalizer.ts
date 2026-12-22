@@ -36,40 +36,14 @@ export class OutputNormalizer implements IOutputNormalizer {
       // Decode to string
       const text = this.decodeData(data)
       
-      // Check if decoding produced replacement characters (indicates invalid UTF-8)
-      // U+FFFD is the replacement character used by TextDecoder for invalid sequences
-      if (text.includes('\ufffd')) {
-        this.logger.debug('InvalidUtf8Detected', { originalLength })
-        return {
-          text: '',
-          isBinary: true,
-          printableRatio: 0,
-          originalLength
-        }
-      }
-      
       // Calculate printability
       const { printable, ratio } = this.calculatePrintability(text)
       
-      // Drop chunks that are mostly non-printable noise
-      if (ratio < this.MIN_PRINTABLE_RATIO) {
-        this.logger.debug('OutputDropped', {
-          reason: 'LowPrintableRatio',
-          ratio: ratio.toFixed(2),
-          length: originalLength
-        })
-        
-        return {
-          text: '',
-          isBinary: true,
-          printableRatio: ratio,
-          originalLength
-        }
-      }
-
+      // Characters that cannot be shown are left out, one by one. The rest is
+      // always kept: a single bad byte must not cost a whole block of output.
       return {
         text: printable,
-        isBinary: false,
+        isBinary: ratio < this.MIN_PRINTABLE_RATIO,
         printableRatio: ratio,
         originalLength
       }

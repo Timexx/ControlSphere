@@ -39,12 +39,19 @@ describe('MessageValidator', () => {
       const data = {
         secretKey: 'a'.repeat(64),
         hostname: 'server-1',
-        ip: 'not-an-ip'
+        ip: ''
       }
-      const result = validator.validate(data, 'register')
-      
-      expect(result.valid).toBe(false)
-      expect(result.errors?.[0]).toContain('IP')
+      for (const ip of ['999.1.1.1', '10.0.0', 'a b', '$(id)', '-x', 5]) {
+        const result = validator.validate({ ...data, ip }, 'register')
+        expect(result.valid).toBe(false)
+        expect(result.errors?.[0]).toContain('IP')
+      }
+    })
+
+    test('should accept IPv6 and the hostname agents fall back to', () => {
+      for (const ip of ['10.0.0.1', 'fd00::1', '::ffff:10.0.0.1', 'server-1', 'db.example.org']) {
+        expect(validator.validate({ secretKey: 'a'.repeat(64), hostname: 'server-1', ip }, 'register').valid).toBe(true)
+      }
     })
 
     test('should reject missing required fields', () => {
@@ -182,16 +189,10 @@ describe('MessageValidator', () => {
       expect(result.sanitized?.token).toBeUndefined()
     })
 
-    test('should truncate very long strings', () => {
-      const longString = 'a'.repeat(1_000_001)
-      const data = {
-        commandId: 'cmd-123',
-        output: longString,
-        exitCode: 0
-      }
-      const result = validator.validate(data, 'command_response')
-      
-      expect(result.data.output.length).toBe(1_000_000)
+    test('should refuse very long strings instead of cutting them', () => {
+      const command = (length: number) => validator.validate({ machineId: 'm1', command: 'x'.repeat(length) }, 'execute_command')
+      expect(command(1_500_000).data.command).toHaveLength(1_500_000)
+      expect(command(2_000_001).valid).toBe(false)
     })
 
     test('should convert buffers to base64', () => {

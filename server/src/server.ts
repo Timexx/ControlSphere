@@ -7,6 +7,7 @@ import { createWebSocketSessionAuth } from './infrastructure/auth/WebSocketSessi
 import { WebSocketUpgradeHandler } from './infrastructure/ws/WebSocketUpgradeHandler'
 import type { ServerConfig, WebSocketUpgradeConfig } from './types/config'
 import { ConnectionRegistry } from './connection/ConnectionRegistry'
+import { AgentGateway } from './connection/AgentGateway'
 import { AgentConnectionManager } from './connection/AgentConnectionManager'
 import { WebClientConnectionManager } from './connection/WebClientConnectionManager'
 import { SecureRemoteTerminalService } from './domain/services/SecureRemoteTerminalService'
@@ -18,6 +19,7 @@ import { updateChecker } from './lib/update-checker'
 import { realtimeEvents } from './lib/realtime-events'
 import { notificationService } from './lib/notification-service'
 import { stampClientIp } from './lib/client-ip'
+import { criticalReason } from './lib/critical-commands'
 
 const dev = process.env.NODE_ENV !== 'production'
 const hostname = process.env.HOSTNAME || '0.0.0.0'
@@ -73,7 +75,6 @@ async function bootstrap(): Promise<void> {
   // Initialize SecureRemoteTerminalService
   // Configuration via environment variables:
   // - SESSION_TOKEN_SECRET (required): 32-byte hex for session token HMAC
-  // - SESSION_EXPIRY_SECONDS (optional): session lifetime in seconds
   // - RATE_LIMIT_TOKENS_PER_SEC (optional): tokens per second
   // - RATE_LIMIT_BURST_TOKENS (optional): burst allowance
   // - CLOCK_SKEW_TOLERANCE_SECONDS (optional): timestamp tolerance
@@ -86,69 +87,26 @@ async function bootstrap(): Promise<void> {
   const agentManager = new AgentConnectionManager(prisma, registry, broadcast, logger, terminalService, jwtSecretValue)
   const webClientManager = new WebClientConnectionManager(prisma, registry, broadcast, secretProvider, logger, terminalService)
 
-  // Configure orchestrator with dispatchers
+  const gateway = new AgentGateway(prisma, registry, terminalService, async () => secretEncryption, logger)
   orchestrator.configure({
-    sendCommand: async (machineId: string, executionId: string, command: string) => {
-      const agentWs = registry.getMachine(machineId)
-      if (!agentWs || agentWs.readyState !== 1) {
-        logger.warn('OrchestratorSendCommandFailed', { machineId, executionId, reason: 'agent not connected' })
-        return false
-      }
-
-      try {
-        // Get agent secret for HMAC signing
-        const machine = await prisma.machine.findUnique({
-          where: { id: machineId },
-          select: { secretKey: true }
-        })
-
-        if (!machine?.secretKey) {
-          logger.error('OrchestratorSendCommandFailed', { machineId, executionId, reason: 'no secret hash found' })
-          return false
-        }
-
-        // Decrypt stored secret key (same as terminal path)
-        const plainSecret = secretEncryption.decrypt(machine.secretKey)
-
-        // Create session token for execute_command capability
-        const sessionToken = await terminalService.issueSessionToken(
-          'system', // System user for orchestrator jobs
-          machineId,
-          ['execute_command']
-        )
-
-        // Create secure message with HMAC
-        const secureMsg = await terminalService.createSecureMessage(
-          sessionToken,
-          'execute_command',
-          { commandId: executionId, command },
-          plainSecret
-        )
-
-        logger.info('SecureCommandDispatched', {
-          machineId,
-          executionId,
-          sessionId: sessionToken.sessionId,
-          commandLength: command.length
-        })
-
-        agentWs.send(JSON.stringify(secureMsg))
-        return true
-      } catch (error) {
-        logger.error('OrchestratorSendCommandFailed', {
-          machineId,
-          executionId,
-          error: (error as Error).message
-        })
-        return false
-      }
+    sendCommand: (machineId, commandId, command, timeoutSeconds) =>
+      gateway.sendCommand({ machineId, commandId, command, timeoutSeconds, userId: 'system', kind: 'job' }),
+    cancelCommand: (machineId, commandId) => gateway.cancelCommand(machineId, commandId, 'system'),
+    adoptCommand: (machineId, commandId, command, timeoutSeconds) => {
+      const power = criticalReason(command) === 'power'
+      registry.commands.track({ commandId, machineId, kind: 'job', power }, timeoutSeconds * 1000)
+      registry.commands.agentLost(machineId) // until the agent registers and says whether it still runs
     },
-    isMachineOnline: (machineId: string) => {
-      const agentWs = registry.getMachine(machineId)
-      return agentWs && agentWs.readyState === 1
-    },
+    isMachineOnline: (machineId) => registry.isConnected(machineId),
     broadcast
   })
+  // Before agents can connect, so that no answer is missed
+  try {
+    const jobs = await orchestrator.resumeJobs()
+    if (jobs.resumed || jobs.closed) logger.info('JobsAfterRestart', jobs)
+  } catch (error) {
+    logger.error('JobResumeFailed', { error: (error as Error).message })
+  }
 
   const wsConfig: WebSocketUpgradeConfig = {
     allowedPaths: ['/ws/agent', '/ws/web'],

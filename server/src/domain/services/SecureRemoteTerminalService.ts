@@ -31,9 +31,16 @@ export interface SessionToken {
   signature: string
 }
 
+export type AgentMessageType =
+  | 'terminal_input'
+  | 'terminal_resize'
+  | 'terminal_close'
+  | 'execute_command'
+  | 'cancel_command'
+  | 'update_agent'
+
 export interface SecureMessage {
   type: string
-  sessionToken: SessionToken
   data: {
     sessionId: string
     machineId: string
@@ -49,6 +56,27 @@ export interface ValidationResult {
   reason?: string
 }
 
+/** Terminal sessions end this long after the last input, */
+export const TERMINAL_IDLE_SECONDS = 15 * 60
+/** and never last longer than this. */
+export const TERMINAL_MAX_SECONDS = 8 * 3600
+/** Input waiting for the rate limit; more than a large paste. */
+const MAX_WAITING_INPUT = 1024 * 1024
+const INPUT_RETRY_MS = 50
+
+/** The agent's side of an open terminal. */
+interface AgentLink {
+  /** Machine key, kept for the session so that a keystroke needs no database. */
+  secret: string
+  /** False if the agent is not connected. */
+  send: (wireType: string, data: SecureMessage['data']) => boolean
+  isConnected: () => boolean
+  waiting: string
+  timer?: NodeJS.Timeout
+}
+
+export type InputResult = 'ok' | 'not_found' | 'agent_offline' | 'overflow'
+
 interface RateLimitBucket {
   sessionId: string
   tokensAvailable: number
@@ -58,15 +86,17 @@ interface RateLimitBucket {
 
 export class SecureRemoteTerminalService {
   private activeSessions: Map<string, SessionToken> = new Map()
+  private agentLinks: Map<string, AgentLink> = new Map()
   private rateLimitBuckets: Map<string, RateLimitBucket> = new Map()
   private recentNonces: Map<string, Set<string>> = new Map() // Per-machine nonce history
 
-  private readonly SESSION_EXPIRY_SECONDS = 300 // 5 minutes
   private readonly RATE_LIMIT_TOKENS = 100 // messages per second
   private readonly RATE_LIMIT_BURST = 20 // allowed burst
   private readonly NONCE_HISTORY_SIZE = 10000 // recent nonces to track
   private readonly CLOCK_SKEW_TOLERANCE = 60 // seconds
-  private readonly TOKEN_REFRESH_THRESHOLD = 60 // refresh if <60 sec left
+
+  /** Told when a session has expired; it is still open at that time. */
+  onSessionExpired: (sessionId: string, reason: 'idle' | 'max_age') => void = (id) => void this.endSession(id)
 
   private readonly serverSecret: string
 
@@ -84,7 +114,7 @@ export class SecureRemoteTerminalService {
     this.serverSecret = serverSecret
 
     // Periodically clean up expired sessions and old nonces
-    setInterval(() => this.cleanupExpiredData(), 60000)
+    setInterval(() => this.cleanupExpiredData(), 30000).unref?.()
   }
 
   /**
@@ -102,23 +132,11 @@ export class SecureRemoteTerminalService {
     machineId: string,
     capabilities: string[] = ['spawn', 'input', 'resize']
   ): Promise<SessionToken> {
-    // Skip ACL check for system user (orchestrator, internal operations)
-    if (userId !== 'system') {
-      // Validate ACL: User must have access to this machine
-      const access = await this.validateUserMachineAccess(userId, machineId)
-      if (!access) {
-        this.logger.warn('SessionTokenRejected', {
-          reason: 'User has no access to machine',
-          userId,
-          machineId
-        })
-        throw new Error('Unauthorized: No access to this machine')
-      }
-    }
+    await this.requireMachineAccess(userId, machineId)
 
     const sessionId = uuidv4()
     const now = Math.floor(Date.now() / 1000)
-    const expiresAt = now + this.SESSION_EXPIRY_SECONDS
+    const expiresAt = now + TERMINAL_IDLE_SECONDS
 
     const token: SessionToken = {
       sessionId,
@@ -130,19 +148,7 @@ export class SecureRemoteTerminalService {
       signature: '' // Will be populated below
     }
 
-    // Sign token with server secret (stored in .env)
-    const msgToSign = JSON.stringify({
-      sessionId,
-      userId,
-      machineId,
-      issuedAt: now,
-      expiresAt,
-      capabilities
-    })
-    token.signature = crypto
-      .createHmac('sha256', this.serverSecret)
-      .update(msgToSign)
-      .digest('hex')
+    token.signature = this.signToken(token)
 
     // Store session (for audit trail and cleanup)
     this.activeSessions.set(sessionId, token)
@@ -185,11 +191,40 @@ export class SecureRemoteTerminalService {
   }
 
   /**
-   * Validate and possibly refresh a session token
+   * Token for a single command or update: nothing to keep, and not a shell in
+   * the audit log.
+   */
+  async issueCommandToken(userId: string, machineId: string, capability: string): Promise<SessionToken> {
+    await this.requireMachineAccess(userId, machineId)
+    const now = Math.floor(Date.now() / 1000)
+    const token: SessionToken = {
+      sessionId: uuidv4(), userId, machineId, issuedAt: now, expiresAt: now + 60, capabilities: [capability], signature: '',
+    }
+    token.signature = this.signToken(token)
+    return token
+  }
+
+  /** Jobs run as `system`; their targets were authorized when they were created. */
+  private async requireMachineAccess(userId: string, machineId: string): Promise<void> {
+    if (userId === 'system' || (await this.validateUserMachineAccess(userId, machineId))) return
+    this.logger.warn('SessionTokenRejected', { reason: 'User has no access to machine', userId, machineId })
+    throw new Error('Unauthorized: No access to this machine')
+  }
+
+  private signToken(token: SessionToken): string {
+    const { sessionId, userId, machineId, issuedAt, expiresAt, capabilities } = token
+    return crypto
+      .createHmac('sha256', this.serverSecret)
+      .update(JSON.stringify({ sessionId, userId, machineId, issuedAt, expiresAt, capabilities }))
+      .digest('hex')
+  }
+
+  /**
+   * Validate a session token
    * ISO 27001 A.14.1.2: Ongoing authentication validation
    *
    * @param token - Session token to validate
-   * @returns true if valid (and optionally refreshed), false if expired/invalid
+   * @returns true if valid, false if expired/invalid
    */
   async validateSessionToken(token: SessionToken): Promise<boolean> {
     const now = Math.floor(Date.now() / 1000)
@@ -205,48 +240,12 @@ export class SecureRemoteTerminalService {
     }
 
     // Check signature (detect tampering)
-    const msgToSign = JSON.stringify({
-      sessionId: token.sessionId,
-      userId: token.userId,
-      machineId: token.machineId,
-      issuedAt: token.issuedAt,
-      expiresAt: token.expiresAt,
-      capabilities: token.capabilities
-    })
-    const expectedSignature = crypto
-      .createHmac('sha256', this.serverSecret)
-      .update(msgToSign)
-      .digest('hex')
-
-    if (!this.timingSafeEqual(token.signature, expectedSignature)) {
+    if (!this.timingSafeEqual(token.signature, this.signToken(token))) {
       this.logger.warn('SessionTokenTampering', {
         sessionId: token.sessionId,
         userId: token.userId
       })
       return false
-    }
-
-    // Refresh if close to expiry
-    if (now + this.TOKEN_REFRESH_THRESHOLD >= token.expiresAt) {
-      token.expiresAt = now + this.SESSION_EXPIRY_SECONDS
-      // Re-sign with new expiry
-      const newMsgToSign = JSON.stringify({
-        sessionId: token.sessionId,
-        userId: token.userId,
-        machineId: token.machineId,
-        issuedAt: token.issuedAt,
-        expiresAt: token.expiresAt,
-        capabilities: token.capabilities
-      })
-      token.signature = crypto
-        .createHmac('sha256', this.serverSecret)
-        .update(newMsgToSign)
-        .digest('hex')
-
-      this.logger.debug('SessionTokenRefreshed', {
-        sessionId: token.sessionId,
-        newExpiresAt: new Date(token.expiresAt * 1000).toISOString()
-      })
     }
 
     return true
@@ -259,89 +258,80 @@ export class SecureRemoteTerminalService {
     return this.activeSessions.get(sessionId) || null
   }
 
+  /** Connects a session with its agent; needed before input can be sent. */
+  attachAgent(sessionId: string, link: Pick<AgentLink, 'secret' | 'send' | 'isConnected'>): void {
+    this.agentLinks.set(sessionId, { ...link, waiting: '' })
+  }
+
   /**
-   * Create a secure message wrapper with HMAC, nonce, and timestamp
-   * For use in terminal_input, terminal_resize, execute_command
+   * Send keystrokes in the order they were typed. Above the rate limit they
+   * are collected and sent together, never dropped.
+   */
+  sendInput(sessionId: string, data: string): InputResult {
+    const token = this.activeSessions.get(sessionId)
+    const link = this.agentLinks.get(sessionId)
+    if (!token || !link) return 'not_found'
+    if (!link.isConnected()) return 'agent_offline'
+    if (link.waiting.length + data.length > MAX_WAITING_INPUT) return 'overflow'
+
+    const now = Math.floor(Date.now() / 1000)
+    token.expiresAt = Math.min(now + TERMINAL_IDLE_SECONDS, token.issuedAt + TERMINAL_MAX_SECONDS)
+    token.signature = this.signToken(token)
+
+    link.waiting += data
+    if (!link.timer) this.flushInput(sessionId, false)
+    return 'ok'
+  }
+
+  private flushInput(sessionId: string, force: boolean): void {
+    const link = this.agentLinks.get(sessionId)
+    const token = this.activeSessions.get(sessionId)
+    if (!link || !token) return
+    clearTimeout(link.timer)
+    link.timer = undefined
+    if (!link.waiting) return
+    if (!force && !this.takeRateToken(sessionId)) {
+      link.timer = setTimeout(() => this.flushInput(sessionId, false), INPUT_RETRY_MS)
+      return
+    }
+    const data = link.waiting
+    link.waiting = ''
+    link.send('terminal_stdin', this.signMessage(token, 'terminal_input', { data }, link.secret).data)
+  }
+
+  /** Send a resize or close; input typed before it goes out first. */
+  sendToAgent(sessionId: string, type: 'terminal_resize' | 'terminal_close', payload: Record<string, unknown>): InputResult {
+    const token = this.activeSessions.get(sessionId)
+    const link = this.agentLinks.get(sessionId)
+    if (!token || !link) return 'not_found'
+    if (!link.isConnected()) return 'agent_offline'
+    if (type === 'terminal_close') this.flushInput(sessionId, true)
+    return link.send(type, this.signMessage(token, type, payload, link.secret).data) ? 'ok' : 'agent_offline'
+  }
+
+  /**
+   * Sign a message for an agent with its key, a nonce and the time.
+   * The agent checks type, sessionId, machineId, payload, nonce and timestamp
+   * in exactly this order; the payload travels as a JSON string.
    *
    * ISO 27001 A.14.2.1: Message integrity and authenticity
    * ISO 27001 A.12.6.1: Protection against replay attacks
    */
-  async createSecureMessage(
-    sessionToken: SessionToken,
-    type: 'terminal_input' | 'terminal_resize' | 'execute_command' | 'terminal_spawn' | 'update_agent',
-    payload: string | Record<string, any>,
-    agentSecret: string // Machine's registration secret (or hash)
-  ): Promise<SecureMessage> {
-    // Generate secure random nonce
+  signMessage(
+    target: Pick<SessionToken, 'sessionId' | 'machineId'>,
+    type: AgentMessageType,
+    payload: Record<string, unknown>,
+    agentSecret: string
+  ): SecureMessage {
+    const { sessionId, machineId } = target
     const nonce = crypto.randomBytes(16).toString('hex')
-
-    // ISO 8601 timestamp with millisecond precision (server side)
     const timestamp = new Date().toISOString()
-
-    // Construct message to sign (deterministic JSON)
-    // Agent expects: type, sessionId, machineId, payload (string), nonce, timestamp
-
-    // Ensure payload is normalized consistently for signing and transport
-    let normalizedPayloadObj: Record<string, any> = payload as Record<string, any>
-    if (type === 'terminal_resize') {
-      const p = payload as { cols: number; rows: number }
-      normalizedPayloadObj = { cols: p.cols, rows: p.rows }
-    } else if (type === 'execute_command') {
-      const p = (payload as { commandId?: string; command?: string }) || {}
-      normalizedPayloadObj = {
-        commandId: p.commandId ?? '',
-        command: p.command ?? ''
-      }
-    } else if (type === 'update_agent') {
-      // Fixed key order; the agent derives the download URL itself
-      const p = (payload as { commandId?: string; version?: string; sha256?: string; size?: number }) || {}
-      normalizedPayloadObj = {
-        commandId: p.commandId ?? '',
-        version: p.version ?? '',
-        sha256: p.sha256 ?? '',
-        size: Number(p.size ?? 0)
-      }
-    } else if (typeof payload === 'string') {
-      // If already a string, parse it back to object for normalization
-      try {
-        normalizedPayloadObj = JSON.parse(payload)
-      } catch (e) {
-        // If parse fails, wrap as data
-        normalizedPayloadObj = { data: payload }
-      }
-    }
-
-    // Stringify for transport (this is what agent will receive)
-    const payloadString = JSON.stringify(normalizedPayloadObj)
-
-    // Sign with the stringified payload (what agent will reconstruct and verify with)
-    const msgToSign = JSON.stringify({
-      type,
-      sessionId: sessionToken.sessionId,
-      machineId: sessionToken.machineId,
-      payload: payloadString,
-      nonce,
-      timestamp
-    })
-
-    // Compute HMAC-SHA256
+    const body = JSON.stringify(payload)
     const hmac = crypto
       .createHmac('sha256', agentSecret)
-      .update(Buffer.from(msgToSign, 'utf-8'))
+      .update(JSON.stringify({ type, sessionId, machineId, payload: body, nonce, timestamp }))
       .digest('hex')
-    
-    return {
-      type,
-      sessionToken,
-      data: {
-        sessionId: sessionToken.sessionId,
-        machineId: sessionToken.machineId,
-        payload: payloadString, // Always string for transport
-        nonce,
-        timestamp,
-        hmac
-      }
-    }
+    return { type, data: { sessionId, machineId, payload: body, nonce, timestamp, hmac } }
   }
 
   /**
@@ -429,7 +419,7 @@ export class SecureRemoteTerminalService {
    *
    * @returns true if message is allowed, false if rate limit exceeded
    */
-  async enforceRateLimit(sessionId: string): Promise<boolean> {
+  takeRateToken(sessionId: string): boolean {
     let bucket = this.rateLimitBuckets.get(sessionId)
     if (!bucket) {
       bucket = {
@@ -475,9 +465,13 @@ export class SecureRemoteTerminalService {
    * End a terminal session (on close)
    * ISO 27001 A.12.4.1: Audit logging of session lifecycle
    */
-  async endSession(sessionId: string): Promise<void> {
+  async endSession(sessionId: string, reason?: string): Promise<void> {
     const token = this.activeSessions.get(sessionId)
     if (!token) return
+    this.activeSessions.delete(sessionId)
+    this.rateLimitBuckets.delete(sessionId)
+    clearTimeout(this.agentLinks.get(sessionId)?.timer)
+    this.agentLinks.delete(sessionId)
 
     const now = Math.floor(Date.now() / 1000)
     const duration = now - token.issuedAt
@@ -499,16 +493,14 @@ export class SecureRemoteTerminalService {
           machineId: token.machineId,
           details: JSON.stringify({
             sessionId,
-            duration
+            duration,
+            ...(reason ? { reason } : {})
           })
         }
       })
     } catch (error) {
       this.logger.error('AuditLogFailed', { error: (error as Error).message })
     }
-
-    this.activeSessions.delete(sessionId)
-    this.rateLimitBuckets.delete(sessionId)
   }
 
   /**
@@ -586,14 +578,13 @@ export class SecureRemoteTerminalService {
    * Periodic cleanup of expired data
    * ISO 27001 A.13.2.1: Management of removable media and disposal
    */
-  private async cleanupExpiredData(): Promise<void> {
+  private cleanupExpiredData(): void {
     const now = Math.floor(Date.now() / 1000)
 
     // Remove expired sessions
     for (const [sessionId, token] of this.activeSessions) {
       if (token.expiresAt <= now) {
-        this.activeSessions.delete(sessionId)
-        this.rateLimitBuckets.delete(sessionId)
+        this.onSessionExpired(sessionId, now - token.issuedAt >= TERMINAL_MAX_SECONDS ? 'max_age' : 'idle')
       }
     }
 

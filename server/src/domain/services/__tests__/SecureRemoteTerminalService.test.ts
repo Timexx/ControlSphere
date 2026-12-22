@@ -76,12 +76,12 @@ describe('SecureRemoteTerminalService', () => {
         )
       })
 
-      it('should set expiry to 5 minutes', async () => {
+      it('should expire after 15 minutes without input', async () => {
         const beforeIssue = Math.floor(Date.now() / 1000)
         const token = await service.issueSessionToken('user1', 'machine1')
         const afterIssue = Math.floor(Date.now() / 1000)
 
-        const expectedExpiry = beforeIssue + 300
+        const expectedExpiry = beforeIssue + 900
         expect(token.expiresAt).toBeGreaterThanOrEqual(expectedExpiry)
         expect(token.expiresAt).toBeLessThanOrEqual(expectedExpiry + 2)
       })
@@ -179,35 +179,6 @@ describe('SecureRemoteTerminalService', () => {
         expect(valid).toBe(false)
       })
 
-      it('should refresh token if close to expiry', async () => {
-        const originalExpiry = token.expiresAt
-        const now = Math.floor(Date.now() / 1000)
-        // Set token to expire in 50 seconds (which is < 60s threshold, so should refresh)
-        token.expiresAt = now + 50
-        
-        // Need to re-sign with new expiry time to pass validation
-        const serverSecret = process.env.SESSION_TOKEN_SECRET!
-        const msgToSign = JSON.stringify({
-          sessionId: token.sessionId,
-          userId: token.userId,
-          machineId: token.machineId,
-          issuedAt: token.issuedAt,
-          expiresAt: token.expiresAt,
-          capabilities: token.capabilities
-        })
-        token.signature = require('crypto')
-          .createHmac('sha256', serverSecret)
-          .update(msgToSign)
-          .digest('hex')
-
-        const valid = await service.validateSessionToken(token)
-        expect(valid).toBe(true)
-        expect(token.expiresAt).toBeGreaterThan(now + 50)
-        expect(logger.debug).toHaveBeenCalledWith(
-          'SessionTokenRefreshed',
-          expect.anything()
-        )
-      })
     })
 
     describe('getSessionToken', () => {
@@ -236,7 +207,7 @@ describe('SecureRemoteTerminalService', () => {
 
     describe('createSecureMessage', () => {
       it('should create secure message with HMAC', async () => {
-        const message = await service.createSecureMessage(
+        const message = service.signMessage(
           token,
           'terminal_input',
           { data: 'test input' },
@@ -244,7 +215,7 @@ describe('SecureRemoteTerminalService', () => {
         )
 
         expect(message.type).toBe('terminal_input')
-        expect(message.sessionToken).toBe(token)
+        expect(message).not.toHaveProperty('sessionToken')
         expect(message.data.sessionId).toBe(token.sessionId)
         expect(message.data.machineId).toBe(token.machineId)
         expect(message.data.nonce).toBeDefined()
@@ -253,13 +224,13 @@ describe('SecureRemoteTerminalService', () => {
       })
 
       it('should generate unique nonces', async () => {
-        const msg1 = await service.createSecureMessage(
+        const msg1 = service.signMessage(
           token,
           'terminal_input',
           { data: 'test1' },
           agentSecret
         )
-        const msg2 = await service.createSecureMessage(
+        const msg2 = service.signMessage(
           token,
           'terminal_input',
           { data: 'test2' },
@@ -270,7 +241,7 @@ describe('SecureRemoteTerminalService', () => {
       })
 
       it('should compute correct HMAC', async () => {
-        const message = await service.createSecureMessage(
+        const message = service.signMessage(
           token,
           'terminal_input',
           { data: 'test' },
@@ -296,7 +267,7 @@ describe('SecureRemoteTerminalService', () => {
       })
 
       it('should use ISO 8601 timestamp', async () => {
-        const message = await service.createSecureMessage(
+        const message = service.signMessage(
           token,
           'terminal_input',
           { data: 'test' },
@@ -309,15 +280,15 @@ describe('SecureRemoteTerminalService', () => {
       })
 
       it('should support all message types', async () => {
-        const types: Array<'terminal_input' | 'terminal_resize' | 'execute_command' | 'terminal_spawn'> = [
+        const types: Array<'terminal_input' | 'terminal_resize' | 'execute_command' | 'terminal_close'> = [
           'terminal_input',
           'terminal_resize',
           'execute_command',
-          'terminal_spawn'
+          'terminal_close'
         ]
 
         for (const type of types) {
-          const message = await service.createSecureMessage(
+          const message = service.signMessage(
             token,
             type,
             { data: 'test' },
@@ -330,7 +301,7 @@ describe('SecureRemoteTerminalService', () => {
 
     describe('validateSecureMessage', () => {
       it('should validate correct message', async () => {
-        const message = await service.createSecureMessage(
+        const message = service.signMessage(
           token,
           'terminal_input',
           { data: 'test' },
@@ -347,7 +318,7 @@ describe('SecureRemoteTerminalService', () => {
       })
 
       it('should reject message with bad HMAC', async () => {
-        const message = await service.createSecureMessage(
+        const message = service.signMessage(
           token,
           'terminal_input',
           { data: 'test' },
@@ -366,7 +337,7 @@ describe('SecureRemoteTerminalService', () => {
       })
 
       it('should reject message with modified payload', async () => {
-        const message = await service.createSecureMessage(
+        const message = service.signMessage(
           token,
           'terminal_input',
           { data: 'original' },
@@ -384,7 +355,7 @@ describe('SecureRemoteTerminalService', () => {
       })
 
       it('should reject message with old timestamp', async () => {
-        const message = await service.createSecureMessage(
+        const message = service.signMessage(
           token,
           'terminal_input',
           { data: 'test' },
@@ -403,7 +374,7 @@ describe('SecureRemoteTerminalService', () => {
       })
 
       it('should reject replayed message (same nonce)', async () => {
-        const message = await service.createSecureMessage(
+        const message = service.signMessage(
           token,
           'terminal_input',
           { data: 'test' },
@@ -433,13 +404,13 @@ describe('SecureRemoteTerminalService', () => {
       })
 
       it('should accept different nonces', async () => {
-        const msg1 = await service.createSecureMessage(
+        const msg1 = service.signMessage(
           token,
           'terminal_input',
           { data: 'test1' },
           agentSecret
         )
-        const msg2 = await service.createSecureMessage(
+        const msg2 = service.signMessage(
           token,
           'terminal_input',
           { data: 'test2' },
@@ -462,7 +433,7 @@ describe('SecureRemoteTerminalService', () => {
       })
 
       it('should reject message with wrong agent secret', async () => {
-        const message = await service.createSecureMessage(
+        const message = service.signMessage(
           token,
           'terminal_input',
           { data: 'test' },
@@ -491,7 +462,7 @@ describe('SecureRemoteTerminalService', () => {
 
     it('should allow up to 100 messages per second', async () => {
       for (let i = 0; i < 100; i++) {
-        const allowed = await service.enforceRateLimit(sessionId)
+        const allowed = service.takeRateToken(sessionId)
         expect(allowed).toBe(true)
       }
     })
@@ -499,13 +470,13 @@ describe('SecureRemoteTerminalService', () => {
     it('should block messages when rate limit exceeded', async () => {
       // Consume all tokens
       for (let i = 0; i < 100; i++) {
-        await service.enforceRateLimit(sessionId)
+        service.takeRateToken(sessionId)
       }
 
       // Next messages should be blocked (no tokens left)
       let blocked = false
       for (let i = 0; i < 5; i++) {
-        const allowed = await service.enforceRateLimit(sessionId)
+        const allowed = service.takeRateToken(sessionId)
         if (!allowed) {
           blocked = true
           break
@@ -517,7 +488,7 @@ describe('SecureRemoteTerminalService', () => {
     it('should refill tokens over time', async () => {
       // Consume all tokens
       for (let i = 0; i < 100; i++) {
-        await service.enforceRateLimit(sessionId)
+        service.takeRateToken(sessionId)
       }
 
       // Wait 1.1 seconds (should get ~100 tokens back to max)
@@ -526,7 +497,7 @@ describe('SecureRemoteTerminalService', () => {
       // Should have tokens available again
       let available = 0
       for (let i = 0; i < 50; i++) {
-        const allowed = await service.enforceRateLimit(sessionId)
+        const allowed = service.takeRateToken(sessionId)
         if (allowed) available++
       }
 
@@ -536,13 +507,13 @@ describe('SecureRemoteTerminalService', () => {
     it('should log excessive rate limit hits', async () => {
       // Consume all 100 tokens
       for (let i = 0; i < 100; i++) {
-        await service.enforceRateLimit(sessionId)
+        service.takeRateToken(sessionId)
       }
 
       // Now hit rate limit 110 times (exceededCount will be 110)
       // This should trigger logging at exceededCount = 10, 20, 30, etc
       for (let i = 0; i < 110; i++) {
-        await service.enforceRateLimit(sessionId)
+        service.takeRateToken(sessionId)
       }
 
       // Check that warning was called (at 10, 20, 30... 110 hits)
@@ -607,7 +578,7 @@ describe('SecureRemoteTerminalService', () => {
       const token = await service.issueSessionToken('user1', 'machine1')
       const agentSecret = 'test-secret'
 
-      const message = await service.createSecureMessage(
+      const message = service.signMessage(
         token,
         'terminal_input',
         { data: 'test' },

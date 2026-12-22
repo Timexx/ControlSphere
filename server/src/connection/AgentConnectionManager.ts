@@ -2,9 +2,12 @@ import { WebSocket } from 'ws'
 import { IncomingMessage } from 'http'
 import { PrismaClient } from '@prisma/client'
 import crypto from 'crypto'
+import { isIP } from 'net'
 import { orchestrator } from '../lib/orchestrator'
 import { realtimeEvents } from '../lib/realtime-events'
 import { ConnectionRegistry } from './ConnectionRegistry'
+import type { TrackedCommand } from './CommandTracker'
+import { TerminalLifecycle, type TerminalEndReason } from './TerminalLifecycle'
 import { ILogger } from '../types/logger'
 import { MessageParser } from '../protocol/parser/MessageParser'
 import { MessageValidator } from '../protocol/validator/MessageValidator'
@@ -14,7 +17,9 @@ import { SecureRemoteTerminalService } from '../domain/services/SecureRemoteTerm
 import { SecretEncryptionService } from '../infrastructure/crypto/SecretEncryptionService'
 import { stateCache } from '../lib/state-cache'
 
-const TEXT_DECODER = new TextDecoder('utf-8', { fatal: false })
+/** More unsent output than this per browser is skipped, else the server runs out of memory. */
+const MAX_BROWSER_BACKLOG = 4 * 1024 * 1024
+
 function parseInterval(value: string | undefined, fallback: number): number {
   const parsed = Number(value)
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
@@ -24,23 +29,6 @@ const HEARTBEAT_STATUS_INTERVAL_MS = parseInterval(process.env.HEARTBEAT_STATUS_
 const HEARTBEAT_METRICS_INTERVAL_MS = parseInterval(process.env.HEARTBEAT_METRICS_INTERVAL_MS, 15000)
 const HEARTBEAT_PORTS_INTERVAL_MS = parseInterval(process.env.HEARTBEAT_PORTS_INTERVAL_MS, 60000)
 const HEARTBEAT_BROADCAST_INTERVAL_MS = parseInterval(process.env.HEARTBEAT_BROADCAST_INTERVAL_MS, 5000)
-
-function normalizeOutputChunk(raw: unknown): string {
-  if (raw === null || raw === undefined) return ''
-  if (typeof raw === 'string') return raw
-  if (Buffer.isBuffer(raw)) {
-    const text = TEXT_DECODER.decode(raw)
-    const total = text.length || 1
-    const printable = (text.match(/[\t\r\n\x20-\x7E]/g) || []).length
-    const ratio = printable / total
-    return ratio < 0.6 ? '' : text
-  }
-  try {
-    return JSON.stringify(raw)
-  } catch (e) {
-    return String(raw)
-  }
-}
 
 function hashSecretKey(secretKey: string): string {
   return crypto.createHash('sha256').update(secretKey).digest('hex')
@@ -112,6 +100,8 @@ export class AgentConnectionManager {
   private router: MessageRouter
   private normalizer: OutputNormalizer
   private secretEncryption: SecretEncryptionService
+  private terminals: TerminalLifecycle
+  private skippingOutput = new Set<string>()
   private heartbeatState = new Map<string, {
     statusAt: number
     metricsAt: number
@@ -124,7 +114,7 @@ export class AgentConnectionManager {
     private readonly registry: ConnectionRegistry,
     private readonly broadcast: (data: any) => void,
     private readonly logger: ILogger,
-    private readonly terminalService: SecureRemoteTerminalService,
+    terminalService: SecureRemoteTerminalService,
     jwtSecret: string
   ) {
     // Initialize Protocol Layer components for message processing
@@ -133,6 +123,13 @@ export class AgentConnectionManager {
     this.router = new MessageRouter(logger)
     this.normalizer = new OutputNormalizer(logger)
     this.secretEncryption = new SecretEncryptionService(jwtSecret)
+
+    this.terminals = new TerminalLifecycle(registry, terminalService, logger)
+
+    registry.commands.onLost = (command, reason) => {
+      this.logger.warn('CommandLost', { commandId: command.commandId, machineId: command.machineId, reason })
+      this.finishCommand(command, -1, reason)
+    }
 
     // Register handlers for all message types
     this.registerHandlers()
@@ -267,6 +264,8 @@ export class AgentConnectionManager {
       await this.handleTerminalOutput(data)
     })
 
+    this.router.register('terminal_exit', (data: any) => this.handleTerminalExit(data))
+
     this.router.register('port_discovery', async (data: any) => {
       await this.handlePortDiscovery(data)
     })
@@ -287,14 +286,12 @@ export class AgentConnectionManager {
   handleConnection = (ws: WebSocket, req: IncomingMessage): void => {
     this.logger.info('AgentConnected', { ip: req.socket.remoteAddress })
     let machineId: string | null = null
-    let currentParser = new MessageParser(this.logger)
-
     ws.on('message', async (data) => {
       try {
         // Step 1: Parse incoming binary/text data
-        const message = currentParser.parse(data)
+        const message = this.parser.parse(data)
         if (!message) {
-          return // Incomplete message, wait for more data
+          return
         }
 
         const messageType = message.data?.type
@@ -307,6 +304,7 @@ export class AgentConnectionManager {
           })
           if (ws && ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ 
+              type: 'error',
               error: 'Protocol violation: type field required',
               action: 'update_agent',
               message: 'This server requires modern protocol. Please update your agent.' 
@@ -326,9 +324,12 @@ export class AgentConnectionManager {
           })
           if (ws && ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ 
+              type: 'error',
               error: `Validation failed: ${validationResult.errors?.join(', ') || 'Unknown validation error'}`,
-              type: messageType
+              requestType: messageType
             }))
+            // Without a registration the agent would sit there unnoticed
+            if (messageType === 'register') ws.close(1008, 'Invalid registration')
           }
           return
         }
@@ -346,7 +347,9 @@ export class AgentConnectionManager {
               this.registry.deleteMachine(machineId)
             }
             machineId = registeredId
-            this.registry.setMachine(machineId, ws)
+            this.registry.setMachine(machineId, ws, regData.features)
+            this.registry.commands.agentBack(machineId, regData.runningCommands)
+            this.terminals.agentBack(machineId, regData.terminals, regData.secretKey)
           } else if (machineId) {
             const enrichedData = { ...validationResult.data, machineId }
             await this.router.route(messageType, enrichedData)
@@ -369,11 +372,8 @@ export class AgentConnectionManager {
       // it offline – a stale socket closing after a reconnect must not.
       if (machineId && this.registry.isCurrentMachineSocket(machineId, ws)) {
         this.registry.deleteMachine(machineId)
-        try {
-          await orchestrator.handleAgentDisconnect(machineId)
-        } catch (err) {
-          this.logger.error('OrchestratorDisconnectFailed', { error: (err as Error).message })
-        }
+        this.registry.commands.agentLost(machineId)
+        this.terminals.agentLost(machineId)
         try {
           const machine = await this.prisma.machine.update({
             where: { id: machineId },
@@ -402,15 +402,16 @@ export class AgentConnectionManager {
   private async handleAgentRegistration(data: any, ws?: WebSocket): Promise<string> {
     if (!data.secretKey || !/^[a-f0-9]{64}$/i.test(data.secretKey)) {
       if (ws) {
-        ws.send(JSON.stringify({ error: 'Invalid secret key format' }))
+        ws.send(JSON.stringify({ type: 'error', error: 'Invalid secret key format' }))
         ws.close(1008, 'Invalid credentials')
       }
       throw new Error('Invalid secret key format')
     }
 
     let cleanIP = data.ip
-    if (!cleanIP || cleanIP === 'auto-detect' || cleanIP.includes('::ffff:')) {
-      cleanIP = (ws as any)?._socket?.remoteAddress
+    // Agents send their hostname when they cannot find their address
+    if (!isIP(cleanIP ?? '') || cleanIP.includes('::ffff:')) {
+      cleanIP = (ws as any)?._socket?.remoteAddress ?? cleanIP
     }
     if (cleanIP && cleanIP.startsWith('::ffff:')) {
     cleanIP = cleanIP.substring(7)
@@ -437,7 +438,7 @@ export class AgentConnectionManager {
           ip: cleanIP
         })
         if (ws) {
-          ws.send(JSON.stringify({ error: 'Secret key does not match the registered machine' }))
+          ws.send(JSON.stringify({ type: 'error', error: 'Secret key does not match the registered machine' }))
           ws.close(1008, 'Invalid credentials')
         }
         throw new Error('Secret key mismatch for existing machine')
@@ -526,8 +527,11 @@ export class AgentConnectionManager {
           where: { id: machineId },
           data: { status: 'online', lastSeen: new Date() }
         })
+        const wasOnline = stateCache.getMachine(machineId)?.status === 'online'
         stateCache.updateMachineStatus(machineId, 'online', new Date())
         state.statusAt = now
+        // Marked offline by the cleanup while the connection was only stuck
+        if (!wasOnline) this.broadcast({ type: 'machine_status_changed', machineId, status: 'online' })
       }
 
       if (data.metrics && typeof data.metrics === 'object' && now - state.metricsAt >= HEARTBEAT_METRICS_INTERVAL_MS) {
@@ -582,149 +586,85 @@ export class AgentConnectionManager {
    * Handle command response from agent
    * Uses OutputNormalizer to clean output
    */
-  private async handleCommandResponse(data: any): Promise<void> {
-    const { commandId, machineId, output, exitCode, completed } = data
+  private handleCommandResponse(data: any): void {
+    const { commandId, machineId, output, exitCode, completed, reason } = data
 
-    if (!commandId || !machineId) {
-      this.logger.warn('CommandResponseMissingFields', { commandId, machineId })
+    // Only commands this server has sent, and only from the machine they were
+    // sent to. Anything else is a repeated or late answer.
+    const command = this.registry.commands.get(commandId)
+    if (!command) {
+      this.logger.debug('CommandResponseUnknown', { commandId, machineId })
+      return
+    }
+    if (command.machineId !== machineId) {
+      this.logger.warn('CommandResponseMachineMismatch', { commandId, machineId, expected: command.machineId })
       return
     }
 
-    // An agent may only answer commands that were sent to its own machine.
-    const commandMachine = this.registry.getCommandMachine(commandId)
-    if (commandMachine && commandMachine !== machineId) {
-      this.logger.warn('CommandResponseMachineMismatch', { commandId, machineId, expected: commandMachine })
-      return
-    }
-
-    // Normalize output using Protocol Layer OutputNormalizer
-    const normalized = this.normalizer.normalize(output)
-
-    if (normalized.text) {
-      this.broadcast({
-        type: 'command_output',
-        machineId,
-        commandId,
-        output: normalized.text,
-        completed: false
-      })
-
-      await orchestrator.handleCommandOutput({
-        machineId,
-        commandId,
-        output: normalized.text,
-        completed: false
-      })
+    const { text } = this.normalizer.normalize(output)
+    if (text) {
+      if (command.kind === 'job') orchestrator.handleOutput(commandId, text)
+      else this.broadcast({ type: 'command_output', machineId, commandId, output: text, completed: false })
     }
 
     if (completed) {
-      this.broadcast({
-        type: 'command_completed',
-        machineId,
-        commandId,
-        exitCode: exitCode ?? 0,
-        timestamp: new Date()
-      })
-
-      await orchestrator.handleCommandOutput({
-        machineId,
-        commandId,
-        output: '',
-        completed: true,
-        exitCode: exitCode ?? 0
-      })
-
-      this.registry.clearCommand(commandId)
+      this.registry.commands.finish(commandId)
       this.registry.finishAgentUpdate(commandId)
+      this.finishCommand(command, exitCode ?? 0, reason)
     }
   }
 
-  /**
-   * Handle terminal output from agent
-   * ISO 27001 A.14.2.1: Validates HMAC, normalizes output before broadcasting
-   * Secure Terminal Service: Validates secure message envelope
-   */
-  private async handleTerminalOutput(data: any): Promise<void> {
-    // Support both old-style and new secure message format
-    const sessionId = data.sessionId || data.data?.sessionId
-    const machineId = data.machineId || data.data?.machineId
-    const output = data.output || data.data?.payload?.output || data.data?.payload
-
-    if (!sessionId || !machineId) {
-      this.logger.warn('TerminalOutputMissingFields', { sessionId, machineId })
+  /** Report the end of a command to whoever started it. */
+  private finishCommand(command: TrackedCommand, exitCode: number, reason?: string): void {
+    const { commandId, machineId, kind, power } = command
+    // Older agents answer -1 to a reboot, others vanish before they can answer
+    if (power && (exitCode === -1 || reason === 'agent_stopped') && reason !== 'cancelled' && reason !== 'no_response') {
+      exitCode = 0
+      reason = undefined
+    }
+    if (kind === 'job') {
+      void orchestrator.handleFinished(commandId, exitCode, reason)
       return
     }
+    this.broadcast({
+      type: 'command_completed', machineId, commandId, exitCode, ...(reason ? { reason } : {}), timestamp: new Date(),
+    })
+  }
+
+  /**
+   * Handle terminal output from agent.
+   *
+   * Passed on unchanged to xterm.js, which handles control characters itself
+   * (the OutputNormalizer would remove some), and only to the browser socket
+   * that opened the session.
+   */
+  private handleTerminalOutput(data: any): void {
+    const { sessionId, machineId, output } = data
 
     // The session must belong to this agent's machine and have a live owner.
     if (this.registry.getTerminalSession(sessionId) !== machineId) {
-      this.logger.warn('TerminalOutputUnknownSession', { sessionId, machineId })
+      this.logger.debug('TerminalOutputUnknownSession', { sessionId, machineId })
       return
     }
-    const ownerWs = this.registry.getTerminalOwner(sessionId)
-    if (!ownerWs || ownerWs.readyState !== WebSocket.OPEN) {
+    const owner = this.registry.getTerminalOwner(sessionId)
+    if (!output || owner?.readyState !== WebSocket.OPEN) return
+
+    let text = output
+    if ((owner.bufferedAmount ?? 0) > MAX_BROWSER_BACKLOG) {
+      if (!this.skippingOutput.has(sessionId)) this.logger.warn('TerminalOutputSkipped', { sessionId, machineId })
+      this.skippingOutput.add(sessionId)
       return
     }
+    if (this.skippingOutput.delete(sessionId)) text = `\r\n[… Ausgabe übersprungen, die Verbindung war zu langsam …]\r\n${output}`
+    owner.send(JSON.stringify({ type: 'terminal_output', machineId, sessionId, output: text, timestamp: new Date() }))
+  }
 
-    // If new secure message format, validate HMAC
-    if (data.type === 'terminal_output' && data.data?.hmac) {
-      try {
-        const machine = await this.prisma.machine.findUnique({
-          where: { id: machineId },
-          select: { secretKeyHash: true }
-        })
-
-        if (!machine || !machine.secretKeyHash) {
-          this.logger.warn('TerminalOutputMachineSecretNotFound', { machineId })
-          return
-        }
-
-        // Validate secure message
-        const validation = await this.terminalService.validateSecureMessage(
-          data,
-          machineId,
-          machine.secretKeyHash
-        )
-
-        if (!validation.valid) {
-          this.logger.warn('TerminalOutputHmacValidationFailed', {
-            sessionId,
-            machineId,
-            reason: validation.reason
-          })
-          return
-        }
-
-        this.logger.debug('TerminalOutputHmacValidated', { sessionId, nonce: data.data.nonce.substring(0, 8) + '...' })
-      } catch (error) {
-        this.logger.error('TerminalOutputValidationException', {
-          sessionId,
-          error: (error as Error).message
-        })
-        return
-      }
-    }
-
-    // Terminal PTY output is passed through raw to xterm.js which is a full
-    // terminal emulator and handles all control characters and ANSI sequences
-    // natively. The OutputNormalizer must NOT be used here because it strips
-    // essential control characters (BS 0x08, BEL 0x07, etc.) that are required
-    // for proper terminal behavior (backspace, cursor movement, etc.).
-    // Terminal output goes only to the browser socket that opened the session.
-    if (output) {
-      ownerWs.send(JSON.stringify({
-        type: 'terminal_output',
-        machineId,
-        sessionId,
-        output,
-        timestamp: new Date()
-      }))
-    }
-
-    this.logger.debug('TerminalOutputBroadcast', {
-      machineId,
-      sessionId,
-      outputSize: (output || '').length
-    })
+  private handleTerminalExit(data: any): void {
+    const { sessionId, machineId, exitCode, error } = data
+    if (this.registry.getTerminalSession(sessionId) !== machineId) return
+    const reason: TerminalEndReason = data.reason === 'spawn_failed' || data.reason === 'closed' ? data.reason : 'exited'
+    this.skippingOutput.delete(sessionId)
+    this.terminals.end(sessionId, reason, { exitCode, error: error?.slice(0, 300), agentDone: true })
   }
 
   /**

@@ -74,10 +74,10 @@ describe('WebClientConnectionManager update_agent', () => {
     })
 
     terminalService = {
-      issueSessionToken: vi.fn(async (userId: string, machineId: string) => ({
+      issueCommandToken: vi.fn(async (userId: string, machineId: string) => ({
         sessionId: 'sess-1', userId, machineId,
       })),
-      createSecureMessage: vi.fn(async (token: any, type: string, payload: any) => ({
+      signMessage: vi.fn((token: any, type: string, payload: any) => ({
         data: {
           sessionId: token.sessionId,
           machineId: token.machineId,
@@ -150,9 +150,9 @@ describe('WebClientConnectionManager update_agent', () => {
       expect(JSON.parse(message.data.payload)).toEqual({ commandId: 'upd-test1', version: 'v2', sha256: SHA, size: 1234 })
       expect(Object.keys(JSON.parse(message.data.payload))).toEqual(['commandId', 'version', 'sha256', 'size'])
 
-      expect(terminalService.issueSessionToken).toHaveBeenCalledWith('u1', 'm1', ['update_agent'])
-      expect(terminalService.createSecureMessage).toHaveBeenCalledTimes(1)
-      const args = terminalService.createSecureMessage.mock.calls[0]
+      expect(terminalService.issueCommandToken).toHaveBeenCalledWith('u1', 'm1', 'update_agent')
+      expect(terminalService.signMessage).toHaveBeenCalledTimes(1)
+      const args = terminalService.signMessage.mock.calls[0]
       expect(args[1]).toBe('update_agent')
       expect(args[2]).toEqual({ commandId: 'upd-test1', version: 'v2', sha256: SHA, size: 1234 })
       expect(args[2]).not.toHaveProperty('serverUrl')
@@ -218,7 +218,7 @@ describe('WebClientConnectionManager update_agent', () => {
       send(ws, { type: 'update_agent', machineId: 'm1', commandId: 'upd-second' })
       await expectCompleted(ws, 1)
       expect(agentWs.send).toHaveBeenCalledTimes(1)
-      expect(terminalService.createSecureMessage).toHaveBeenCalledTimes(1)
+      expect(terminalService.signMessage).toHaveBeenCalledTimes(1)
       expect(mocks.auditCreate).toHaveBeenCalledTimes(1)
       expect(registry.hasPendingAgentUpdate('m1')).toBe(true)
       registry.finishAgentUpdate('upd-first')

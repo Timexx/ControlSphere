@@ -4,7 +4,26 @@
  * Sanitizes and normalizes message data
  */
 
+import { isIP } from 'net'
 import { ILogger } from '../../types/logger'
+
+const HOSTNAME = /^(?=.{1,253}$)[A-Za-z0-9_]([A-Za-z0-9_-]{0,62}[A-Za-z0-9_])?(\.[A-Za-z0-9_]([A-Za-z0-9_-]{0,62}[A-Za-z0-9_])?)*$/
+const MAX_FIELD_LENGTH = 2_000_000
+const ID = /^[A-Za-z0-9_-]{1,64}$/
+
+function invalidId(data: any, field: string): string | null {
+  const value = data[field]
+  return value === undefined || (typeof value === 'string' && ID.test(value)) ? null : `Invalid ${field}`
+}
+
+/** Ids reported by an agent; bad entries make the whole list invalid. */
+function invalidIdList(data: any, field: string): string | null {
+  const value = data[field]
+  if (value === undefined || value === null) return null
+  return Array.isArray(value) && value.length <= 1000 && value.every((v) => typeof v === 'string' && ID.test(v))
+    ? null
+    : `Invalid ${field}`
+}
 
 export interface ValidationResult {
   valid: boolean
@@ -25,7 +44,7 @@ export interface IMessageValidator {
 const MESSAGE_SCHEMAS: Record<string, any> = {
   register: {
     required: ['secretKey', 'hostname', 'ip'],
-    optional: ['type', 'osInfo', 'machineInfo', 'agentVersion', 'arch', 'platform'],
+    optional: ['type', 'osInfo', 'machineInfo', 'agentVersion', 'arch', 'platform', 'features', 'terminals', 'runningCommands'],
     validate: (data: any) => {
       if (typeof data.secretKey !== 'string' || data.secretKey.length !== 64) {
         return 'secretKey must be 64-character hex string'
@@ -33,7 +52,8 @@ const MESSAGE_SCHEMAS: Record<string, any> = {
       if (!data.hostname || data.hostname.length > 255) {
         return 'Invalid hostname'
       }
-      if (!data.ip || !/^(\d{1,3}\.){3}\d{1,3}$/.test(data.ip)) {
+      // Agents fall back to the hostname when they cannot find their address
+      if (typeof data.ip !== 'string' || (!isIP(data.ip) && (/^[\d.]+$/.test(data.ip) || !HOSTNAME.test(data.ip)))) {
         return 'Invalid IP address'
       }
       // Optional agent metadata: short, restricted charset (stored and rendered in the UI)
@@ -44,7 +64,7 @@ const MESSAGE_SCHEMAS: Record<string, any> = {
           return `Invalid ${field}`
         }
       }
-      return null
+      return invalidIdList(data, 'features') ?? invalidIdList(data, 'terminals') ?? invalidIdList(data, 'runningCommands')
     }
   },
   heartbeat: {
@@ -59,12 +79,21 @@ const MESSAGE_SCHEMAS: Record<string, any> = {
   },
   command_response: {
     required: ['commandId', 'output', 'exitCode'],
-    optional: ['type', 'machineId', 'completed'],
+    optional: ['type', 'machineId', 'completed', 'reason'],
     validate: (data: any) => {
       if (typeof data.exitCode !== 'number') {
         return 'exitCode must be a number'
       }
-      return null
+      return invalidId(data, 'reason')
+    }
+  },
+  terminal_exit: {
+    required: ['sessionId'],
+    optional: ['type', 'machineId', 'exitCode', 'reason', 'error'],
+    validate: (data: any) => {
+      if (data.exitCode !== undefined && typeof data.exitCode !== 'number') return 'exitCode must be a number'
+      if (data.error !== undefined && typeof data.error !== 'string') return 'error must be a string'
+      return invalidId(data, 'sessionId') ?? invalidId(data, 'reason')
     }
   },
   terminal_output: {
@@ -79,8 +108,13 @@ const MESSAGE_SCHEMAS: Record<string, any> = {
   },
   spawn_terminal: {
     required: ['machineId'],
-    optional: ['type', 'sessionId'], // sessionId is optional (client may send random one, server creates real one)
-    validate: () => null
+    optional: ['type', 'requestId'],
+    validate: (data: any) => invalidId(data, 'requestId')
+  },
+  terminal_close: {
+    required: ['machineId', 'sessionId'],
+    optional: ['type'],
+    validate: null
   },
   terminal_input: {
     required: ['machineId', 'sessionId'],
@@ -115,24 +149,36 @@ const MESSAGE_SCHEMAS: Record<string, any> = {
   // Web client commands
   execute_command: {
     required: ['machineId', 'command'],
-    optional: ['type', 'sessionId'],
+    optional: ['type', 'commandId', 'timeoutSeconds'],
     validate: (data: any) => {
       if (typeof data.command !== 'string' || data.command.trim().length === 0) {
         return 'command must be a non-empty string'
       }
-      return null
+      const limit = data.timeoutSeconds
+      if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 6 * 3600)) {
+        return 'timeoutSeconds must be between 1 and 21600'
+      }
+      return invalidId(data, 'commandId')
     }
+  },
+
+  cancel_command: {
+    required: ['machineId', 'commandId'],
+    optional: ['type'],
+    validate: (data: any) => invalidId(data, 'commandId')
+  },
+
+  update_packages: {
+    required: ['machineId', 'commandId', 'packages'],
+    optional: ['type'],
+    validate: (data: any) => invalidId(data, 'commandId')
+      ?? (data.packages === 'all' ? null : (Array.isArray(data.packages) && data.packages.length ? invalidIdList(data, 'packages') : 'Invalid packages'))
   },
 
   update_agent: {
     required: ['machineId'],
     optional: ['type', 'commandId'],
-    validate: (data: any) => {
-      if (data.commandId !== undefined && (typeof data.commandId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(data.commandId))) {
-        return 'Invalid commandId'
-      }
-      return null
-    }
+    validate: (data: any) => invalidId(data, 'commandId')
   },
 
   trigger_scan: {
@@ -176,6 +222,13 @@ export class MessageValidator implements IMessageValidator {
       }
     }
 
+    // Refused, not cut: half a command must never run
+    const tooLong = Object.keys(data).filter((key) => typeof data[key] === 'string' && data[key].length > MAX_FIELD_LENGTH)
+    if (tooLong.length > 0) {
+      this.logger.warn('MessageFieldTooLong', { schemaName, fields: tooLong })
+      return { valid: false, errors: [`Fields too long: ${tooLong.join(', ')}`], reason: 'TooLong' }
+    }
+
     // Check for unknown fields
     const allowedFields = [...schema.required, ...(schema.optional || [])]
     const unknownFields = Object.keys(data).filter((key) => !allowedFields.includes(key))
@@ -209,7 +262,6 @@ export class MessageValidator implements IMessageValidator {
    * Sanitize and normalize message data
    * - Remove sensitive fields from logging
    * - Normalize data types
-   * - Size limits
    */
   sanitize(data: any, options: { preserveSecrets?: boolean } = {}): any {
     const { preserveSecrets = false } = options
@@ -226,15 +278,6 @@ export class MessageValidator implements IMessageValidator {
       delete sanitized.secretKeyHash
       delete sanitized.password
       delete sanitized.token
-    }
-
-    // Limit string sizes
-    for (const key in sanitized) {
-      if (typeof sanitized[key] === 'string' && sanitized[key].length > 1000000) {
-        // Limit to 1MB per field
-        sanitized[key] = sanitized[key].substring(0, 1000000)
-        this.logger.warn('MessageFieldTruncated', { key, originalLength: sanitized[key].length })
-      }
     }
 
     // Normalize buffer to base64

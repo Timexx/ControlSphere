@@ -52,11 +52,14 @@ export class MessageRouter implements IMessageRouter {
         this.logger.debug('MessageRouted', { type })
       }
     } catch (error) {
-      this.logger.error('MessageHandlerError', {
-        type,
-        error: (error as Error).message,
-        stack: (error as Error).stack
-      })
+      // Refusals that the caller reports to the client are not failures
+      if (!(error as { expected?: boolean }).expected) {
+        this.logger.error('MessageHandlerError', {
+          type,
+          error: (error as Error).message,
+          stack: (error as Error).stack
+        })
+      }
       throw error
     }
   }

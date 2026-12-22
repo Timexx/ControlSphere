@@ -8,11 +8,14 @@ import { MessageRouter } from '../protocol/router/MessageRouter'
 import { SecureRemoteTerminalService } from '../domain/services/SecureRemoteTerminalService'
 import { SecretEncryptionService } from '../infrastructure/crypto/SecretEncryptionService'
 import type { MachineAccess } from './ConnectionRegistry'
+import { AgentGateway, type DispatchError } from './AgentGateway'
+import { TerminalLifecycle } from './TerminalLifecycle'
 // Relative imports only: '@/...' aliases do not resolve in the ts-node custom server
 // (which is also why lib/audit.ts cannot be used here).
 import { canAccessMachine, getAccessibleMachineIds, type UserRole } from '../lib/authorization'
 import { getAgentBinary } from '../lib/agent-manifest'
 import { isCriticalCommand } from '../lib/critical-commands'
+import { buildPackageUpdate, PACKAGE_UPDATE_TIMEOUT_SECONDS } from '../lib/package-update'
 import { hasStepUp, isSessionLive, STEP_UP_REQUIRED } from '../lib/session-state'
 import type { WebSessionContext } from '../types/auth'
 import { randomBytes } from 'crypto'
@@ -33,9 +36,23 @@ const MESSAGE_POLICY: Record<string, { roles: UserRole[]; machine: boolean }> = 
   spawn_terminal:  { roles: ['admin', 'user'], machine: true },
   terminal_input:  { roles: ['admin', 'user'], machine: true },
   terminal_resize: { roles: ['admin', 'user'], machine: true },
+  terminal_close:  { roles: ['admin', 'user', 'viewer'], machine: true },
   execute_command: { roles: ['admin', 'user'], machine: true },
+  cancel_command:  { roles: ['admin', 'user'], machine: true },
+  update_packages: { roles: ['admin', 'user'], machine: true },
   trigger_scan:    { roles: ['admin', 'user'], machine: true },
   update_agent:    { roles: ['admin'],         machine: true },
+}
+
+/** Messages about an open terminal, checked without the database. */
+const TERMINAL_MESSAGES = new Set(['terminal_input', 'terminal_resize', 'terminal_close'])
+
+/** A request that cannot be carried out; the code is translated in the browser. */
+class RequestError extends Error {
+  readonly expected = true
+  constructor(readonly code: DispatchError | 'not_found' | 'overflow' | 'forbidden' | 'no_packages' | 'unsupported_packages') {
+    super(code)
+  }
 }
 
 interface AuthenticatedClient {
@@ -61,16 +78,15 @@ export class WebClientConnectionManager {
   private parser: MessageParser
   private validator: MessageValidator
   private router: MessageRouter
-  // browser socket -> terminal sessionIds opened from it (ended when that socket closes)
-  private socketSessions: Map<WebSocket, Set<string>> = new Map()
-  private secretEncryption!: SecretEncryptionService
+  private gateway: AgentGateway
+  private terminals: TerminalLifecycle
   private accessRefreshTimer: NodeJS.Timeout | null = null
 
   constructor(
     private readonly prisma: PrismaClient,
     private readonly registry: ConnectionRegistry,
     private readonly broadcast: (data: any) => void,
-    private readonly jwtSecret: () => Promise<string>,
+    jwtSecret: () => Promise<string>,
     private readonly logger: ILogger,
     private readonly terminalService: SecureRemoteTerminalService
   ) {
@@ -79,8 +95,11 @@ export class WebClientConnectionManager {
     this.validator = new MessageValidator(logger)
     this.router = new MessageRouter(logger)
     
-    // Initialize encryption service (will be async initialized)
-    this.initializeEncryption()
+    let encryption: Promise<SecretEncryptionService> | undefined
+    this.gateway = new AgentGateway(prisma, registry, terminalService, () =>
+      (encryption ??= jwtSecret().then((secret) => new SecretEncryptionService(secret))), logger)
+    this.terminals = new TerminalLifecycle(registry, terminalService, logger)
+    terminalService.onSessionExpired = (sessionId, reason) => this.terminals.end(sessionId, reason)
 
     // Register handlers for all web client message types
     this.registerHandlers()
@@ -101,7 +120,6 @@ export class WebClientConnectionManager {
     this.accessRefreshTimer = null
   }
 
-  /** Load role/active flag from the DB. Returns null for unknown or inactive users. */
   private async auditDenied(action: string, userId: string, machineId: string | undefined, details: Record<string, unknown>): Promise<void> {
     try {
       await this.prisma.auditLog.create({
@@ -118,6 +136,7 @@ export class WebClientConnectionManager {
     }
   }
 
+  /** Load role/active flag from the DB. Returns null for unknown or inactive users. */
   private async loadClientUser(userId: string): Promise<{ role: UserRole; username: string } | null> {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
@@ -141,12 +160,19 @@ export class WebClientConnectionManager {
       const user = live ? await this.loadClientUser(info.userId) : null
       if (!user) {
         this.logger.warn('WebClientRevoked', { userId: info.userId })
+        this.endTerminals(ws, 'access_revoked')
         try { ws.close(1008, 'Unauthorized') } catch {}
         this.registry.deleteWebClient(ws)
         continue
       }
       const machineAccess = await this.loadMachineAccess(info.userId, user.role)
       this.registry.updateWebClient(ws, { role: user.role, machineAccess, accessLoadedAt: Date.now() })
+      for (const sessionId of this.registry.terminalSessionsOwnedBy(ws)) {
+        const machineId = this.registry.getTerminalSession(sessionId)!
+        if (user.role === 'viewer' || !this.registry.canClientSeeMachine(ws, machineId)) {
+          this.terminals.end(sessionId, 'access_revoked')
+        }
+      }
     }
   }
 
@@ -169,7 +195,7 @@ export class WebClientConnectionManager {
       const machineId = typeof data?.machineId === 'string' ? data.machineId : ''
       if (!machineId) return 'machineId missing'
 
-      if (type === 'terminal_input' || type === 'terminal_resize') {
+      if (TERMINAL_MESSAGES.has(type)) {
         if (!this.registry.canClientSeeMachine(ws, machineId)) return 'no machine access'
         const sessionId = data?.sessionId
         if (this.registry.getTerminalSession(sessionId) !== machineId) return 'session does not belong to machine'
@@ -181,14 +207,9 @@ export class WebClientConnectionManager {
 
     // Confirmed on the server, so the dialog in the browser cannot be skipped
     const needsStepUp =
-      type === 'spawn_terminal' || (type === 'execute_command' && isCriticalCommand(String(data?.command ?? '')))
+      type === 'spawn_terminal' || type === 'update_packages' || (type === 'execute_command' && isCriticalCommand(String(data?.command ?? '')))
     if (needsStepUp && !hasStepUp(client.userId, client.sid)) return STEP_UP_REQUIRED
     return null
-  }
-
-  private async initializeEncryption() {
-    const secret = await this.jwtSecret()
-    this.secretEncryption = new SecretEncryptionService(secret)
   }
 
   /**
@@ -196,35 +217,25 @@ export class WebClientConnectionManager {
    * ISO 27001 A.14.2.1: Input validation before handler execution
    */
   private registerHandlers(): void {
-    // Spawn terminal handler
-    this.router.register('spawn_terminal', async (data: any) => {
-      await this.handleSpawnTerminal(data)
-    })
+    this.router.register('spawn_terminal', (data: any) => this.handleSpawnTerminal(data))
+    this.router.register('terminal_input', (data: any) => this.handleTerminalInput(data))
+    this.router.register('terminal_resize', (data: any) => this.handleTerminalResize(data))
+    this.router.register('terminal_close', (data: any) => this.terminals.end(data.sessionId, 'closed'))
+    this.router.register('execute_command', (data: any) => this.handleExecuteCommand(data))
+    this.router.register('cancel_command', (data: any) => this.handleCancelCommand(data))
+    this.router.register('update_packages', (data: any) => this.handleUpdatePackages(data))
+    this.router.register('update_agent', (data: any) => this.handleUpdateAgent(data))
+    this.router.register('trigger_scan', (data: any) => this.handleTriggerScan(data))
+  }
 
-    // Terminal input handler
-    this.router.register('terminal_input', async (data: any) => {
-      await this.handleTerminalInput(data)
-    })
-
-    // Terminal resize handler
-    this.router.register('terminal_resize', async (data: any) => {
-      await this.handleTerminalResize(data)
-    })
-
-    // Execute command handler
-    this.router.register('execute_command', async (data: any) => {
-      await this.handleExecuteCommand(data)
-    })
-
-    // Update agent handler
-    this.router.register('update_agent', async (data: any) => {
-      await this.handleUpdateAgent(data)
-    })
-
-    // Trigger scan handler
-    this.router.register('trigger_scan', async (data: any) => {
-      await this.handleTriggerScan(data)
-    })
+  /** Every refused request is answered, with the ids needed to match it. */
+  private sendError(ws: WebSocket, request: any, code: string, message: string): void {
+    if (ws.readyState !== WebSocket.OPEN) return
+    const ids: Record<string, string> = {}
+    for (const key of ['requestId', 'commandId', 'sessionId', 'machineId']) {
+      if (typeof request?.[key] === 'string') ids[key] = request[key].slice(0, 64)
+    }
+    ws.send(JSON.stringify({ type: 'error', message, code, requestType: request?.type, ...ids }))
   }
 
   /**
@@ -277,393 +288,174 @@ export class WebClientConnectionManager {
     }
     this.logger.info('WebClientAuthenticated', { userId: session.userId, username: session.username, role: session.role })
 
-    let currentParser = new MessageParser(this.logger)
-
-    ws.on('message', async (data) => {
-      try {
-        // Step 2: Parse incoming data
-        const message = currentParser.parse(data)
-        if (!message) {
-          return // Incomplete message
-        }
-
-        const messageType = message.data?.type
-        if (!messageType) {
-          this.logger.warn('WebClientMessageMissingType', { fields: Object.keys(message.data ?? {}).slice(0, 20) })
-          return
-        }
-
-        // Step 3: Validate message against schema
-        const validationResult = this.validator.validate(message.data, messageType)
-        if (!validationResult.valid) {
-          this.logger.warn('WebClientMessageValidationFailed', { type: messageType, errors: validationResult.errors })
-          ws.send(JSON.stringify({ type: 'error', message: 'Invalid message format' }))
-          return
-        }
-
-        // Step 4: Authorize (role + machine access) before anything reaches an agent
-        const denied = await this.authorizeMessage(ws, session, messageType, validationResult.data)
-        if (denied) {
-          this.logger.warn('WebClientMessageForbidden', {
-            type: messageType,
-            userId: session.userId,
-            machineId: validationResult.data?.machineId,
-            reason: denied,
-          })
-          if (messageType !== 'terminal_input' && messageType !== 'terminal_resize') {
-            await this.auditDenied(
-              denied === STEP_UP_REQUIRED ? 'STEP_UP_REQUIRED' : 'MACHINE_ACCESS_DENIED',
-              session.userId,
-              validationResult.data?.machineId,
-              { reason: denied, type: messageType, channel: 'websocket' }
-            )
-          }
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({
-              type: 'error',
-              message: 'Forbidden',
-              requestType: messageType,
-              ...(denied === STEP_UP_REQUIRED ? { code: STEP_UP_REQUIRED } : {}),
-              ...(typeof message.data?.commandId === 'string' ? { commandId: message.data.commandId } : {}),
-            }))
-          }
-          return
-        }
-
-        // Step 5: Route validated message to handler
-        try {
-          const enrichedData = {
-            ...validationResult.data,
-            userId: session.userId,
-            username: session.username,
-            clientWs: ws
-          }
-          await this.router.route(messageType, enrichedData)
-        } catch (error) {
-          this.logger.error('WebClientMessageHandlingFailed', {
-            type: messageType,
-            error: (error as Error).message
-          })
-          ws.send(JSON.stringify({ type: 'error', message: 'Failed to process message' }))
-        }
-      } catch (error) {
+    // One message after the other, otherwise keystrokes overtake each other
+    let queue = Promise.resolve()
+    ws.on('message', (data) => {
+      queue = queue.then(() => this.processMessage(ws, session, data as Buffer)).catch((error) => {
         this.logger.error('WebClientMessageError', { error: (error as Error).message })
-      }
+      })
     })
 
-    ws.on('close', async () => {
+    const leave = () => {
+      this.endTerminals(ws, 'closed')
+      this.registry.deleteWebClient(ws)
+    }
+    ws.on('close', () => {
       this.logger.info('WebClientDisconnected', { userId: session.userId })
-
-      // End the terminal sessions opened from this socket (other tabs keep theirs)
-      await this.cleanupSocketSessions(ws, session.userId)
-
-      this.registry.deleteWebClient(ws)
+      leave()
     })
-
-    ws.on('error', async (error) => {
+    ws.on('error', (error) => {
       this.logger.error('WebClientSocketError', { error: (error as Error).message })
-      await this.cleanupSocketSessions(ws, session.userId)
-      this.registry.deleteWebClient(ws)
+      leave()
     })
 
     pausable.resume?.()
   }
 
-  /**
-   * Handle spawn terminal request
-   * ISO 27001 A.14.2.1: Validates machineId and sessionId
-   * Secure Terminal Service: Issues session token, creates secure message envelope
-   */
-  private async handleSpawnTerminal(data: any): Promise<void> {
-    const { machineId, userId } = data
-    const clientWs: WebSocket | undefined = data.clientWs
-
-    if (!machineId || !userId || !clientWs) {
-      this.logger.warn('SpawnTerminalMissingFields', { machineId, userId })
+  private async processMessage(ws: WebSocket, session: AuthenticatedClient, raw: Buffer): Promise<void> {
+    const message = this.parser.parse(raw)
+    const type = message?.data?.type
+    if (typeof type !== 'string') {
+      this.logger.warn('WebClientMessageMissingType', { fields: Object.keys(message?.data ?? {}).slice(0, 20) })
+      this.sendError(ws, null, 'invalid_message', 'Invalid message format')
       return
     }
 
-    const agentWs = this.registry.getMachine(machineId)
-    if (!agentWs || agentWs.readyState !== 1) {
-      this.logger.warn('AgentNotConnected', { machineId })
+    const validation = this.validator.validate(message!.data, type)
+    if (!validation.valid) {
+      this.logger.warn('WebClientMessageValidationFailed', { type, errors: validation.errors })
+      this.sendError(ws, message!.data, 'invalid_message', 'Invalid message format')
       return
     }
+    const request = validation.data
 
-    try {
-      // Step 1: Issue session token via SecureRemoteTerminalService
-      const sessionToken = await this.terminalService.issueSessionToken(
-        userId,
-        machineId,
-        ['terminal_input', 'terminal_resize']
-      )
-      this.logger.info('SessionTokenIssued', { sessionId: sessionToken.sessionId, userId, machineId })
-
-      // Step 2: Store session mapping for cleanup when this socket disconnects
-      if (!this.socketSessions.has(clientWs)) {
-        this.socketSessions.set(clientWs, new Set())
-      }
-      this.socketSessions.get(clientWs)!.add(sessionToken.sessionId)
-
-      // Step 3: Register terminal session; output is delivered only to this socket
-      this.registry.setTerminalSession(sessionToken.sessionId, machineId, clientWs)
-
-      // Step 4: Send spawn_shell to agent with secure envelope
-      agentWs.send(
-        JSON.stringify({
-          type: 'spawn_shell',
-          data: {
-            sessionId: sessionToken.sessionId,
-            sessionToken: sessionToken
-          }
-        })
-      )
-
-      // Step 5: Send session info back to the requesting socket
-      if (clientWs.readyState === 1) {
-        clientWs.send(
-          JSON.stringify({
-            type: 'terminal_session_created',
-            sessionId: sessionToken.sessionId,
-            machineId,
-            expiresAt: sessionToken.expiresAt
-          })
+    // Role and machine access, before anything reaches an agent
+    const denied = await this.authorizeMessage(ws, session, type, request)
+    if (denied) {
+      this.logger.warn('WebClientMessageForbidden', {
+        type, userId: session.userId, machineId: request.machineId, reason: denied,
+      })
+      if (!TERMINAL_MESSAGES.has(type)) {
+        await this.auditDenied(
+          denied === STEP_UP_REQUIRED ? 'STEP_UP_REQUIRED' : 'MACHINE_ACCESS_DENIED',
+          session.userId, request.machineId, { reason: denied, type, channel: 'websocket' }
         )
       }
-
-      this.logger.info('SpawnTerminalSuccess', { machineId, sessionId: sessionToken.sessionId })
-    } catch (error) {
-      this.logger.error('SpawnTerminalFailed', {
-        machineId,
-        userId,
-        error: (error as Error).message
-      })
-    }
-  }
-
-  /**
-   * Handle terminal input from web client
-   * ISO 27001 A.14.2.1: Validates sessionId and data
-   * Secure Terminal Service: Enforces rate limiting, wraps with HMAC
-   */
-  private async handleTerminalInput(data: any): Promise<void> {
-    const { machineId, sessionId, userId } = data
-    const input = data.input ?? data.data
-
-    if (!machineId || !sessionId || !userId) {
-      this.logger.warn('TerminalInputMissingFields', { machineId, sessionId, userId })
-      return
-    }
-
-    if (input === undefined || input === null) {
-      this.logger.warn('TerminalInputMissingData', { machineId, sessionId })
-      return
-    }
-
-    const agentWs = this.registry.getMachine(machineId)
-    if (!agentWs || agentWs.readyState !== 1) {
-      this.logger.warn('AgentNotConnected', { machineId })
+      this.sendError(ws, request, denied === STEP_UP_REQUIRED ? STEP_UP_REQUIRED : 'forbidden', 'Forbidden')
       return
     }
 
     try {
-      // Step 1: Enforce rate limiting
-      const rateLimited = await this.terminalService.enforceRateLimit(sessionId)
-      if (!rateLimited) {
-        this.logger.warn('TerminalInputRateLimited', { sessionId, userId })
-        return
-      }
-
-      // Step 2: Get stored session token
-      const sessionToken = await this.terminalService.getSessionToken(sessionId)
-      if (!sessionToken) {
-        this.logger.warn('TerminalInputSessionNotFound', { sessionId })
-        return
-      }
-
-      // Step 3: Verify user owns this session
-      if (sessionToken.userId !== userId) {
-        this.logger.warn('TerminalInputUnauthorizedUser', { sessionId, userId, ownerUserId: sessionToken.userId })
-        return
-      }
-
-      // Step 4: Get machine secret for HMAC
-      const machine = await this.prisma.machine.findUnique({
-        where: { id: machineId },
-        select: { secretKey: true }
-      })
-
-      if (!machine || !machine.secretKey) {
-        this.logger.warn('TerminalInputMachineSecretNotFound', { machineId })
-        return
-      }
-
-      // Decrypt the secret before using it for HMAC
-      const plainSecret = this.secretEncryption.decrypt(machine.secretKey)
-
-      // Step 5: Create secure message with HMAC
-    // Ensure input is a string to match agent expectation and HMAC signature
-    const inputStr = typeof input === 'string' ? input : String(input || '')
-    
-    const secureMessage = await this.terminalService.createSecureMessage(
-      sessionToken,
-      'terminal_input',
-      { data: inputStr },
-      plainSecret
-    )
-
-      this.logger.debug('TerminalInputWrapped', {
-        sessionId,
-        inputSize: String(input).length,
-        nonce: secureMessage.data.nonce.substring(0, 8) + '...'
-      })
-
-      // Step 6: Send to agent with HMAC protection
-      agentWs.send(
-        JSON.stringify({
-          type: 'terminal_stdin',
-          data: secureMessage.data
-        })
-      )
+      await this.router.route(type, { ...request, userId: session.userId, username: session.username, clientWs: ws })
     } catch (error) {
-      this.logger.error('TerminalInputFailed', {
-        sessionId,
-        error: (error as Error).message
-      })
+      if (error instanceof RequestError) {
+        this.logger.info('WebClientRequestRefused', { type, machineId: request.machineId, reason: error.code })
+        this.sendError(ws, request, error.code, 'Request could not be carried out')
+        return
+      }
+      this.logger.error('WebClientMessageHandlingFailed', { type, error: (error as Error).message })
+      this.sendError(ws, request, 'internal_error', 'Failed to process message')
     }
   }
 
   /**
-   * Handle terminal resize request
-   * ISO 27001 A.14.2.1: Validates dimensions
-   * Secure Terminal Service: Rate limiting, HMAC wrapping
+   * Open a shell on the machine. The browser learns the session id from
+   * `terminal_session_created` and its end from `terminal_exit`.
    */
-  private async handleTerminalResize(data: any): Promise<void> {
-    const { machineId, sessionId, userId, cols, rows } = data
+  private async handleSpawnTerminal(data: any): Promise<void> {
+    const { machineId, userId, requestId } = data
+    const clientWs: WebSocket = data.clientWs
 
-    if (!machineId || !sessionId || !userId || !cols || !rows) {
-      this.logger.warn('TerminalResizeMissingFields', { machineId, sessionId, cols, rows })
-      return
+    if (!this.registry.isConnected(machineId)) throw new RequestError('agent_offline')
+    const secret = await this.gateway.machineSecret(machineId)
+    if (!secret) throw new RequestError('machine_key_missing')
+    const token = await this.terminalService.issueSessionToken(userId, machineId, ['terminal_input', 'terminal_resize'])
+    const { sessionId } = token
+
+    // Look the socket up each time: the agent may reconnect during the session
+    const send = (type: string, payload: unknown): boolean => {
+      if (!this.registry.isConnected(machineId)) return false
+      this.registry.getMachine(machineId)!.send(JSON.stringify({ type, data: payload }))
+      return true
     }
+    this.terminalService.attachAgent(sessionId, { secret, send, isConnected: () => this.registry.isConnected(machineId) })
+    this.registry.setTerminalSession(sessionId, machineId, clientWs)
 
-    const agentWs = this.registry.getMachine(machineId)
-    if (!agentWs || agentWs.readyState !== 1) {
-      this.logger.warn('AgentNotConnected', { machineId })
-      return
+    if (clientWs.readyState !== WebSocket.OPEN || !send('spawn_shell', { sessionId })) {
+      this.registry.deleteTerminalSession(sessionId)
+      await this.terminalService.endSession(sessionId, 'not_started')
+      throw new RequestError('agent_offline')
     }
-
-    try {
-      // Step 1: Enforce rate limiting
-      const rateLimited = await this.terminalService.enforceRateLimit(sessionId)
-      if (!rateLimited) {
-        this.logger.warn('TerminalResizeRateLimited', { sessionId })
-        return
-      }
-
-      // Step 2: Get session token and verify ownership
-      const sessionToken = await this.terminalService.getSessionToken(sessionId)
-      if (!sessionToken || sessionToken.userId !== userId) {
-        this.logger.warn('TerminalResizeUnauthorized', { sessionId, userId })
-        return
-      }
-
-      // Step 3: Get machine secret
-      const machine = await this.prisma.machine.findUnique({
-        where: { id: machineId },
-        select: { secretKey: true }
-      })
-
-      if (!machine || !machine.secretKey) {
-        this.logger.warn('TerminalResizeMachineSecretNotFound', { machineId })
-        return
-      }
-
-      // Decrypt the secret before using it for HMAC
-      const plainSecret = this.secretEncryption.decrypt(machine.secretKey)
-
-      // Ensure cols/rows are numbers
-      const colsNum = Number(cols)
-      const rowsNum = Number(rows)
-      const payload = { cols: colsNum, rows: rowsNum }
-
-      // Step 4: Create secure message with HMAC
-      const secureMessage = await this.terminalService.createSecureMessage(
-        sessionToken,
-        'terminal_resize',
-        payload,
-        plainSecret
-      )
-
-      // Step 5: Send to agent with HMAC protection
-      agentWs.send(
-        JSON.stringify({
-          type: 'terminal_resize',
-          data: secureMessage.data
-        })
-      )
-
-      this.logger.debug('TerminalResizeSuccess', { sessionId, cols, rows })
-    } catch (error) {
-      this.logger.error('TerminalResizeFailed', {
-        sessionId,
-        error: (error as Error).message
-      })
-    }
+    clientWs.send(JSON.stringify({
+      type: 'terminal_session_created', sessionId, machineId, ...(requestId ? { requestId } : {}),
+    }))
   }
 
-  /**
-   * Handle execute command request
-   * ISO 27001 A.14.2.1: Validates commandId and command
-   */
+  private handleTerminalInput(data: any): void {
+    const result = this.terminalService.sendInput(data.sessionId, String(data.input ?? data.data ?? ''))
+    if (result !== 'ok') throw new RequestError(result)
+  }
+
+  private handleTerminalResize(data: any): void {
+    const { sessionId, cols, rows } = data
+    // Not worth an error: the size is sent again after the next change
+    this.terminalService.sendToAgent(sessionId, 'terminal_resize', { cols, rows })
+  }
+
   private async handleExecuteCommand(data: any): Promise<void> {
-    const { machineId, commandId, command, userId } = data
+    const { machineId, command, timeoutSeconds, userId } = data
+    const commandId: string = data.commandId ?? `cmd-${randomBytes(8).toString('hex')}`
+    const error = await this.gateway.sendCommand({ machineId, commandId, command, timeoutSeconds, userId, kind: 'web' })
+    if (error) throw new RequestError(error)
+    await this.auditCommand(userId, machineId, { commandId, command })
+  }
 
-    if (!machineId || !command || !userId) {
-      this.logger.warn('ExecuteCommandMissingFields', { machineId, commandId, userId })
-      return
-    }
+  private async handleCancelCommand(data: any): Promise<void> {
+    const { machineId, commandId, userId, clientWs } = data
+    const command = this.registry.commands.get(commandId)
+    // Jobs are stopped on the job page, which checks who may do that
+    if (!command || command.machineId !== machineId || command.kind !== 'web') throw new RequestError('not_found')
+    if (command.userId !== userId && this.registry.getWebClient(clientWs)?.role !== 'admin') throw new RequestError('forbidden')
+    const error = await this.gateway.cancelCommand(machineId, commandId, userId)
+    if (error) throw new RequestError(error)
+  }
 
-    const agentWs = this.registry.getMachine(machineId)
-    if (!agentWs || agentWs.readyState !== 1) {
-      this.logger.warn('AgentNotConnected', { machineId })
-      return
-    }
-
-    // Lookup machine secret and decrypt
-    const machine = await this.prisma.machine.findUnique({
-      where: { id: machineId },
-      select: { secretKey: true }
+  /**
+   * Install updates. The browser only names packages by id; names come from
+   * the database, are checked and turned into a command here.
+   */
+  private async handleUpdatePackages(data: any): Promise<void> {
+    const { machineId, commandId, userId } = data
+    const packages = await this.prisma.vMPackage.findMany({
+      where: {
+        machineId,
+        status: { in: ['update_available', 'security_update'] },
+        ...(data.packages === 'all' ? {} : { id: { in: data.packages } }),
+      },
+      select: { name: true, manager: true },
     })
+    if (!packages.length) throw new RequestError('no_packages')
+    const command = buildPackageUpdate(packages, data.packages === 'all')
+    if (!command) throw new RequestError('unsupported_packages')
+    const error = await this.gateway.sendCommand({
+      machineId, commandId, command, timeoutSeconds: PACKAGE_UPDATE_TIMEOUT_SECONDS, userId, kind: 'web',
+    })
+    if (error) throw new RequestError(error)
+    await this.auditCommand(userId, machineId, { commandId, command })
+  }
 
-    if (!machine || !machine.secretKey) {
-      this.logger.warn('ExecuteCommandMachineSecretNotFound', { machineId })
-      return
-    }
-
-    const plainSecret = this.secretEncryption.decrypt(machine.secretKey)
-
-    // Issue session token for execute_command capability
-    const sessionToken = await this.terminalService.issueSessionToken(userId, machineId, ['execute_command'])
-
-    // Build secure message with deterministic payload
-    const secureMessage = await this.terminalService.createSecureMessage(
-      sessionToken,
-      'execute_command',
-      { commandId, command },
-      plainSecret
-    )
-
-    if (commandId) {
-      this.registry.setCommandSession(commandId, machineId)
-    }
-
-    this.logger.info('ExecuteCommandSecure', { machineId, commandId, commandLength: command.length })
-
-    agentWs.send(
-      JSON.stringify({
-        type: 'execute_command',
-        data: secureMessage.data
+  /** Who ran what; the agent itself reports start and end without the user. */
+  private async auditCommand(userId: string, machineId: string, details: { commandId: string; command: string }): Promise<void> {
+    try {
+      await this.prisma.auditLog.create({
+        data: {
+          action: 'COMMAND_EXEC', userId, machineId,
+          details: JSON.stringify({ ...details, command: details.command.slice(0, 2000) }),
+        },
       })
-    )
+    } catch (error) {
+      this.logger.error('AuditLogFailed', { error: (error as Error).message })
+    }
   }
 
   /**
@@ -728,6 +520,7 @@ export class WebClientConnectionManager {
     const timer = setTimeout(() => {
       // Still pending → neither success nor failure was reported by the agent
       if (this.registry.finishAgentUpdate(commandId)) {
+        this.registry.commands.finish(commandId)
         this.logger.warn('UpdateAgentTimeout', { machineId, commandId, targetVersion: manifest.version })
         this.broadcast({
           type: 'command_output', machineId, commandId, completed: false,
@@ -741,20 +534,20 @@ export class WebClientConnectionManager {
 
     let secureMessage
     try {
-      const plainSecret = this.secretEncryption.decrypt(machine.secretKey)
-      const sessionToken = await this.terminalService.issueSessionToken(userId, machineId, ['update_agent'])
-      secureMessage = await this.terminalService.createSecureMessage(
-        sessionToken,
+      const plainSecret = await this.gateway.machineSecret(machineId)
+      const token = await this.terminalService.issueCommandToken(userId, machineId, 'update_agent')
+      secureMessage = this.terminalService.signMessage(
+        token,
         'update_agent',
         { commandId, version: manifest.version, sha256: binary.sha256, size: binary.size },
-        plainSecret
+        plainSecret!
       )
     } catch (error) {
       this.registry.finishAgentUpdate(commandId)
       reject(`Update konnte nicht signiert werden: ${(error as Error).message}\n`)
       return
     }
-    this.registry.setCommandSession(commandId, machineId)
+    this.registry.commands.track({ commandId, machineId, kind: 'update', userId })
 
     try {
       await this.prisma.auditLog.create({
@@ -790,47 +583,13 @@ export class WebClientConnectionManager {
    */
   private async handleTriggerScan(data: any): Promise<void> {
     const { machineId } = data
-
-    if (!machineId) {
-      this.logger.warn('TriggerScanMissingMachineId')
-      return
-    }
-
-    const agentWs = this.registry.getMachine(machineId)
-    if (!agentWs || agentWs.readyState !== 1) {
-      this.logger.warn('AgentNotConnected', { machineId })
-      return
-    }
-
+    if (!this.registry.isConnected(machineId)) throw new RequestError('agent_offline')
     this.logger.info('ScanTriggered', { machineId })
-
-    agentWs.send(JSON.stringify({ type: 'trigger_scan', data: {} }))
+    this.registry.getMachine(machineId)!.send(JSON.stringify({ type: 'trigger_scan', data: {} }))
   }
 
-  /**
-   * Cleanup user sessions on disconnect
-   * ISO 27001 A.12.4.1: End all terminal sessions for user
-   */
-  private async cleanupSocketSessions(ws: WebSocket, userId: string): Promise<void> {
-    const sessionIds = this.socketSessions.get(ws)
-    this.socketSessions.delete(ws)
-    if (!sessionIds || sessionIds.size === 0) {
-      return
-    }
-
-    for (const sessionId of sessionIds) {
-      this.registry.deleteTerminalSession(sessionId)
-      try {
-        await this.terminalService.endSession(sessionId)
-        this.logger.debug('SessionEndedOnDisconnect', { sessionId, userId })
-      } catch (error) {
-        this.logger.error('SessionEndFailed', {
-          sessionId,
-          error: (error as Error).message
-        })
-      }
-    }
-
-    this.logger.info('UserSessionsCleanedUp', { userId, sessionCount: sessionIds.size })
+  /** Shells end with the browser connection they were opened from. */
+  private endTerminals(ws: WebSocket, reason: 'closed' | 'access_revoked'): void {
+    for (const sessionId of this.registry.terminalSessionsOwnedBy(ws)) this.terminals.end(sessionId, reason)
   }
 }

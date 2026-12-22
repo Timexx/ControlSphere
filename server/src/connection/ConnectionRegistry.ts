@@ -1,19 +1,19 @@
 import { WebSocket } from 'ws'
 import type { UserRole } from '../lib/authorization'
+import { CommandTracker } from './CommandTracker'
 
 export interface MachineConnectionInfo {
   socket: WebSocket
-}
-
-export interface CommandSessionInfo {
-  machineId: string
-  timestamp: number
+  /** Optional messages the agent understands (empty for older agents). */
+  features: Set<string>
 }
 
 export interface TerminalSessionInfo {
   machineId: string
   /** Browser socket that opened the session; output goes only there. */
   owner?: WebSocket
+  /** Runs while the agent is gone. */
+  timer?: NodeJS.Timeout
 }
 
 export type MachineAccess = 'all' | Set<string>
@@ -39,13 +39,21 @@ export function machineIdOfEvent(data: any): string | null {
 }
 
 export class ConnectionRegistry {
+  readonly commands = new CommandTracker()
   private machineConnections = new Map<string, MachineConnectionInfo>()
   private terminalSessions = new Map<string, TerminalSessionInfo>()
-  private commandSessions = new Map<string, CommandSessionInfo>()
   private webClientSessions = new Map<WebSocket, WebClientSessionInfo>()
 
-  setMachine(machineId: string, socket: WebSocket): void {
-    this.machineConnections.set(machineId, { socket })
+  setMachine(machineId: string, socket: WebSocket, features: string[] = []): void {
+    this.machineConnections.set(machineId, { socket, features: new Set(features) })
+  }
+
+  isConnected(machineId: string): boolean {
+    return this.getMachine(machineId)?.readyState === WebSocket.OPEN
+  }
+
+  supports(machineId: string, feature: string): boolean {
+    return this.machineConnections.get(machineId)?.features.has(feature) ?? false
   }
 
   getMachine(machineId: string): WebSocket | null {
@@ -57,18 +65,12 @@ export class ConnectionRegistry {
     return this.machineConnections.get(machineId)?.socket === socket
   }
 
+  /**
+   * Forgets the connection only. Commands and terminals outlive a short
+   * interruption, see CommandTracker and TerminalLifecycle.
+   */
   deleteMachine(machineId: string): void {
     this.machineConnections.delete(machineId)
-    for (const [commandId, info] of this.commandSessions.entries()) {
-      if (info.machineId === machineId) {
-        this.commandSessions.delete(commandId)
-      }
-    }
-    for (const [sessionId, info] of this.terminalSessions.entries()) {
-      if (info.machineId === machineId) {
-        this.terminalSessions.delete(sessionId)
-      }
-    }
   }
 
   setTerminalSession(sessionId: string, machineId: string, owner?: WebSocket): void {
@@ -84,38 +86,30 @@ export class ConnectionRegistry {
   }
 
   deleteTerminalSession(sessionId: string): void {
+    this.setTerminalTimer(sessionId, undefined)
     this.terminalSessions.delete(sessionId)
   }
 
-  findTerminalSessionByMachine(machineId: string): string | undefined {
-    for (const [sid, info] of this.terminalSessions.entries()) {
-      if (info.machineId === machineId) return sid
+  setTerminalTimer(sessionId: string, timer: NodeJS.Timeout | undefined): void {
+    const info = this.terminalSessions.get(sessionId)
+    if (!info) {
+      clearTimeout(timer)
+      return
     }
-    return undefined
+    clearTimeout(info.timer)
+    info.timer = timer
   }
 
-  setCommandSession(commandId: string, machineId: string): void {
-    this.commandSessions.set(commandId, { machineId, timestamp: Date.now() })
+  terminalSessionsOf(machineId: string): string[] {
+    return this.findTerminals((info) => info.machineId === machineId)
   }
 
-  getCommandMachine(commandId: string): string | undefined {
-    return this.commandSessions.get(commandId)?.machineId
+  terminalSessionsOwnedBy(ws: WebSocket): string[] {
+    return this.findTerminals((info) => info.owner === ws)
   }
 
-  getLastCommandForMachine(machineId: string): string | null {
-    let latest: { commandId: string; timestamp: number } | null = null
-    for (const [cmdId, info] of this.commandSessions.entries()) {
-      if (info.machineId === machineId) {
-        if (!latest || info.timestamp > latest.timestamp) {
-          latest = { commandId: cmdId, timestamp: info.timestamp }
-        }
-      }
-    }
-    return latest?.commandId ?? null
-  }
-
-  clearCommand(commandId: string): void {
-    this.commandSessions.delete(commandId)
+  private findTerminals(match: (info: TerminalSessionInfo) => boolean): string[] {
+    return Array.from(this.terminalSessions).filter(([, info]) => match(info)).map(([id]) => id)
   }
 
   // ── agent self-updates in flight (commandId → info) ─────────────────────
@@ -156,9 +150,7 @@ export class ConnectionRegistry {
 
   deleteWebClient(ws: WebSocket): void {
     this.webClientSessions.delete(ws)
-    for (const [sessionId, info] of this.terminalSessions.entries()) {
-      if (info.owner === ws) this.terminalSessions.delete(sessionId)
-    }
+    for (const sessionId of this.terminalSessionsOwnedBy(ws)) this.deleteTerminalSession(sessionId)
   }
 
   listWebClients(): Iterable<WebSocket> {

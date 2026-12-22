@@ -93,6 +93,7 @@ describe('WebClientConnectionManager step-up', () => {
       message: 'Forbidden',
       code: 'step_up_required',
       requestType: 'spawn_terminal',
+      machineId: 'm1',
     })
     expect(agentWs.send).not.toHaveBeenCalled()
     expect(mocks.auditCreate.mock.calls[0][0].data).toMatchObject({

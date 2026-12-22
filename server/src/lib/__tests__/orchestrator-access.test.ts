@@ -1,29 +1,16 @@
-import Module from 'module'
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-// orchestrator.js is CommonJS and require()s ./prisma, which vi.mock cannot reach
-const loader = Module as unknown as { _load: (request: string, ...rest: unknown[]) => unknown }
-const originalLoad = loader._load
+const targets = [{ id: 'm1', status: 'online' }, { id: 'm2', status: 'online' }] as any[]
+const createInDb = vi.hoisted(() => vi.fn())
+vi.mock('../prisma', () => ({ prisma: { job: { create: createInDb } } }))
 
-const targets = [{ id: 'm1', status: 'online' }, { id: 'm2', status: 'online' }]
-const createInDb = vi.fn()
-let orchestrator: any
-
-beforeAll(async () => {
-  loader._load = function (request, ...rest) {
-    if (request === './prisma') return { prisma: { job: { create: createInDb } } }
-    return originalLoad.call(this, request, ...rest)
-  }
-  orchestrator = (await import('../orchestrator')).orchestrator
-})
-
-afterAll(() => {
-  loader._load = originalLoad
-})
+import { orchestrator } from '../orchestrator'
 
 describe('orchestrator target authorization', () => {
   beforeEach(() => {
-    orchestrator.configure({ sendCommand: vi.fn(), isMachineOnline: () => true })
+    orchestrator.configure({
+      sendCommand: vi.fn(), cancelCommand: vi.fn(), adoptCommand: vi.fn(), isMachineOnline: () => true, broadcast: vi.fn(),
+    })
     vi.spyOn(orchestrator, 'resolveTargets').mockResolvedValue(targets)
   })
 

@@ -84,7 +84,7 @@ describe('OutputNormalizer', () => {
     })
 
     test('should calculate correct printability ratio', () => {
-      // 100 bytes, 50 printable = 0.5 ratio (should be dropped as < 0.6)
+      // 100 bytes, 50 printable = 0.5 ratio: marked as binary, but the text is kept
       const buffer = Buffer.alloc(100)
       for (let i = 0; i < 50; i++) {
         buffer[i] = 0x41 // 'A'
@@ -97,7 +97,7 @@ describe('OutputNormalizer', () => {
       
       expect(result.printableRatio).toBeLessThan(0.6)
       expect(result.isBinary).toBe(true)
-      expect(result.text).toBe('')
+      expect(result.text).toBe('A'.repeat(50))
     })
   })
 
@@ -118,7 +118,7 @@ describe('OutputNormalizer', () => {
       expect(result.printableRatio).toBeGreaterThanOrEqual(0.6)
     })
 
-    test('should reject 59% printable content', () => {
+    test('should mark 59% printable content as binary and keep the text', () => {
       const buffer = Buffer.alloc(100)
       for (let i = 0; i < 59; i++) {
         buffer[i] = 0x41 // 'A'
@@ -130,7 +130,7 @@ describe('OutputNormalizer', () => {
       const result = normalizer.normalize(buffer)
       
       expect(result.isBinary).toBe(true)
-      expect(result.text).toBe('')
+      expect(result.text).toBe('A'.repeat(59))
     })
   })
 
@@ -189,8 +189,12 @@ describe('OutputNormalizer', () => {
       const buffer = Buffer.from([0xff, 0xfe, 0xfd])
       const result = normalizer.normalize(buffer)
       
-      // Should not throw, should mark as binary
-      expect(result.isBinary).toBe(true)
+      expect(result.text).toBe('\ufffd\ufffd\ufffd')
+    })
+
+    test('should not lose a block because of one invalid character', () => {
+      const result = normalizer.normalize(Buffer.concat([Buffer.from('before '), Buffer.from([0xff]), Buffer.from(' after')]))
+      expect(result.text).toBe('before \ufffd after')
     })
   })
 

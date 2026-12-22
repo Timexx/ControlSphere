@@ -104,7 +104,7 @@ describe('Terminal Session Integration', () => {
 
     // Step 2: Create secure message with input
     const payload = { data: 'ls -la' }
-    const message = await terminalService.createSecureMessage(
+    const message = terminalService.signMessage(
       token,
       'terminal_input',
       payload,
@@ -120,7 +120,7 @@ describe('Terminal Session Integration', () => {
     expect(message.data.hmac).toBeDefined()
 
     // HMAC should be deterministic for same input
-    const message2 = await terminalService.createSecureMessage(
+    const message2 = terminalService.signMessage(
       token,
       'terminal_input',
       payload,
@@ -136,7 +136,7 @@ describe('Terminal Session Integration', () => {
 
     // Create message
     const payload = { data: 'echo hello' }
-    const message = await terminalService.createSecureMessage(
+    const message = terminalService.signMessage(
       token,
       'terminal_input',
       payload,
@@ -167,7 +167,7 @@ describe('Terminal Session Integration', () => {
     const machineSecret = 'secret-key'
 
     const payload = { data: 'whoami' }
-    const message = await terminalService.createSecureMessage(
+    const message = terminalService.signMessage(
       token,
       'terminal_input',
       payload,
@@ -198,7 +198,7 @@ describe('Terminal Session Integration', () => {
     // Send 100 messages rapidly - should all be allowed
     const resultsPhase1 = []
     for (let i = 0; i < 100; i++) {
-      const allowed = await terminalService.enforceRateLimit(sessionId)
+      const allowed = terminalService.takeRateToken(sessionId)
       resultsPhase1.push(allowed)
     }
     expect(resultsPhase1.every(r => r === true)).toBe(true)
@@ -206,7 +206,7 @@ describe('Terminal Session Integration', () => {
     // Send 10 more immediately - should be blocked (no refill yet)
     const resultsPhase2 = []
     for (let i = 0; i < 10; i++) {
-      const allowed = await terminalService.enforceRateLimit(sessionId)
+      const allowed = terminalService.takeRateToken(sessionId)
       resultsPhase2.push(allowed)
     }
     expect(resultsPhase2.some(r => r === false)).toBe(true)
@@ -252,8 +252,8 @@ describe('Terminal Session Integration', () => {
     const sessionId = token.sessionId
 
     // Consume some tokens
-    await terminalService.enforceRateLimit(sessionId)
-    await terminalService.enforceRateLimit(sessionId)
+    terminalService.takeRateToken(sessionId)
+    terminalService.takeRateToken(sessionId)
 
     // Get rate limit info
     const info = await terminalService.getRateLimitInfo(sessionId)
