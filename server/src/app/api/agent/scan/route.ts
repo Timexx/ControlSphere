@@ -9,8 +9,23 @@ import { triggerCveMirrorOnce } from '@/services/cve-mirror'
 import { clearScanProgress } from '@/lib/scan-progress-store'
 import { classifyIntegritySeverity } from '@/lib/integrity-severity'
 import { shouldIgnoreIntegrityEvent } from '@/lib/integrity-filters'
+import { eventFingerprint, findEventsByFingerprint } from '@/lib/event-fingerprint'
 
 const INTEGRITY_COOLDOWN_MS = 15 * 60 * 1000 // 15 minutes
+const WRITE_CHUNK = 500
+const VULNERABILITY_SUMMARY = eventFingerprint('vulnerability', 'summary')
+
+interface EventCandidate {
+  type: string
+  policyId: string | null
+  severity: string
+  message: string
+  data: string
+  /** Overwrite message, severity and data of the known event */
+  refresh?: boolean
+  /** Also recognise events that were already resolved */
+  matchClosed?: boolean
+}
 
 export async function POST(request: NextRequest) {
   try {
@@ -172,193 +187,108 @@ export async function POST(request: NextRequest) {
     const criticalVulns = vulnerabilityResult.matches.filter((m) => m.severity === 'critical').length
     const highVulns = vulnerabilityResult.matches.filter((m) => m.severity === 'high').length
 
-    // Get ALL existing events for this machine (including resolved) to avoid duplicates
-    const existingEvents = await prisma.securityEvent.findMany({
-      where: {
-        machineId
-      },
-      select: {
-        id: true,
-        type: true,
-        message: true,
-        data: true,
-        status: true,
-        updatedAt: true
-      },
-      orderBy: { createdAt: 'desc' }
-    })
-
-    // Separate open events for quick lookup
-    const existingOpenEvents = existingEvents.filter(e => e.status === 'open' || e.status === 'ack')
-
-    // Create a set of existing event signatures for quick lookup
-    const existingSignatures = new Set(
-      existingOpenEvents.map(e => `${e.type}:${e.message}`)
-    )
-
-    const eventsToCreate: any[] = []
-    const eventsToUpdate: string[] = [] // IDs of existing events to update timestamp
+    // Reduce every reported finding to one candidate per fingerprint, then look up
+    // only those instead of loading all events of the machine.
+    const candidates = new Map<string, EventCandidate>()
 
     for (const finding of configFindings) {
-      const signature = `drift:${finding.message || `Config drift detected at ${finding.targetPath || 'unknown path'}`}`
-      
-      // Check if similar event already exists
-      const existingEvent = existingOpenEvents.find(e => 
-        e.type === 'drift' && 
-        (e.message === finding.message || 
-         (finding.targetPath && e.message?.includes(finding.targetPath)))
-      )
-      
-      if (existingEvent) {
-        eventsToUpdate.push(existingEvent.id)
-      } else {
-        eventsToCreate.push({
-          machineId,
-          policyId: finding.policyId || null,
-          type: 'drift',
-          severity: finding.severity || 'medium',
-          message: finding.message || `Config drift detected at ${finding.targetPath || 'unknown path'}`,
-          data: JSON.stringify(finding),
-        })
-      }
+      const message = finding.message || `Config drift detected at ${finding.targetPath || 'unknown path'}`
+      candidates.set(eventFingerprint('drift', message), {
+        type: 'drift',
+        policyId: finding.policyId || null,
+        severity: finding.severity || 'medium',
+        message,
+        data: JSON.stringify(finding)
+      })
     }
 
     for (const finding of integrityFindings) {
-      const path = typeof finding.targetPath === 'string' ? finding.targetPath : undefined
-      if (shouldIgnoreIntegrityEvent(path)) {
-        continue
-      }
+      const path = typeof finding.targetPath === 'string' && finding.targetPath ? finding.targetPath : undefined
+      if (shouldIgnoreIntegrityEvent(path)) continue
 
-      // Check if similar event already exists
-      const existingEvent = existingOpenEvents.find(e => 
-        e.type === 'integrity' && 
-        (e.message === finding.message || 
-         (finding.targetPath && e.message?.includes(finding.targetPath)))
-      )
-      
-      if (existingEvent) {
-        const withinCooldown =
-          existingEvent.updatedAt &&
-          Date.now() - new Date(existingEvent.updatedAt as any).getTime() < INTEGRITY_COOLDOWN_MS
-        if (withinCooldown) continue
-        eventsToUpdate.push(existingEvent.id)
-      } else {
-        eventsToCreate.push({
-          machineId,
-          policyId: finding.policyId || null,
-          type: 'integrity',
-          severity: classifyIntegritySeverity(path),
-          message: finding.message || `Integrity issue detected at ${finding.targetPath || 'unknown path'}`,
-          data: JSON.stringify(finding),
-        })
-      }
+      const message = finding.message || `Integrity issue detected at ${path || 'unknown path'}`
+      candidates.set(eventFingerprint('integrity', path ?? message), {
+        type: 'integrity',
+        policyId: finding.policyId || null,
+        severity: classifyIntegritySeverity(path),
+        message,
+        data: JSON.stringify(finding)
+      })
     }
 
     for (const event of extraEvents) {
-      const eventMessage = event.message || 'Security event reported by agent'
-      const eventType = event.type || 'vulnerability'
-      
-      // For failed_auth events, check by type and source IP (from data)
-      // Search in ALL events (including resolved) to avoid creating duplicates
-      let existingEvent
-      if (eventType === 'failed_auth' && event.data?.source_ip) {
-        // First check in all events (including resolved) for this source_ip
-        existingEvent = existingEvents.find(e => {
-          if (e.type !== 'failed_auth') return false
-          try {
-            const existingData = typeof e.data === 'string' ? JSON.parse(e.data) : e.data
-            return existingData?.source_ip === event.data.source_ip
-          } catch {
-            return false
-          }
-        })
-      } else {
-        existingEvent = existingOpenEvents.find(e => 
-          e.type === eventType && e.message === eventMessage
-        )
-      }
-      
-      if (existingEvent) {
-        // Update existing event with new data (e.g., updated attempt count)
-        eventsToUpdate.push(existingEvent.id)
-        // Also update the message and data for failed_auth to reflect new count
-        // But PRESERVE the status if user manually marked it as resolved or ack
-        if (eventType === 'failed_auth') {
-          // Only reopen if status was 'open' - respect user's decision to resolve/ack
-          const shouldReopen = existingEvent.status === 'open'
-          await prisma.securityEvent.update({
-            where: { id: existingEvent.id },
-            data: {
-              message: eventMessage,
-              data: JSON.stringify(event.data || event),
-              severity: event.severity || 'medium',
-              // Preserve resolved/ack status - don't reopen manually closed events
-              status: shouldReopen ? 'open' : existingEvent.status,
-              updatedAt: new Date()
-            }
-          })
-        }
-      } else {
-        eventsToCreate.push({
-          machineId,
-          policyId: event.policyId || null,
-          type: eventType,
-          severity: event.severity || 'medium',
-          message: eventMessage,
-          data: JSON.stringify(event.data || event),
-        })
-      }
+      const type = event.type || 'vulnerability'
+      const message = event.message || 'Security event reported by agent'
+      const sourceIp = type === 'failed_auth' ? event.data?.source_ip : undefined
+      candidates.set(eventFingerprint(type, sourceIp || message), {
+        type,
+        policyId: event.policyId || null,
+        severity: event.severity || 'medium',
+        message,
+        data: JSON.stringify(event.data || event),
+        // The attempt count changes, so the stored event follows the report. A
+        // failed_auth event the user closed is recognised too and stays closed.
+        refresh: Boolean(sourceIp),
+        matchClosed: Boolean(sourceIp)
+      })
     }
 
     if (criticalVulns + highVulns > 0) {
-      const eventSeverity = criticalVulns > 0 ? 'critical' : 'high'
-      const vulnMessage = `Detected ${criticalVulns} critical and ${highVulns} high vulnerabilities`
-      const existingVulnerabilityEvent = existingOpenEvents.find(
-        (e) => e.type === 'vulnerability'
-      )
-      const vulnerabilityData = JSON.stringify({
-        matches: vulnerabilityResult.matches.slice(0, 20),
-        critical: criticalVulns,
-        high: highVulns
+      candidates.set(VULNERABILITY_SUMMARY, {
+        type: 'vulnerability',
+        policyId: null,
+        severity: criticalVulns > 0 ? 'critical' : 'high',
+        message: `Detected ${criticalVulns} critical and ${highVulns} high vulnerabilities`,
+        data: JSON.stringify({
+          matches: vulnerabilityResult.matches.slice(0, 20),
+          critical: criticalVulns,
+          high: highVulns
+        }),
+        refresh: true
       })
+    }
 
-      if (existingVulnerabilityEvent) {
+    const closable: string[] = []
+    const openOnly: string[] = []
+    for (const [fingerprint, candidate] of candidates) {
+      (candidate.matchClosed ? closable : openOnly).push(fingerprint)
+    }
+    const known = new Map([
+      ...(await findEventsByFingerprint(prisma, machineId, openOnly, ['open', 'ack'])),
+      ...(await findEventsByFingerprint(prisma, machineId, closable))
+    ])
+
+    const eventsToCreate: Prisma.SecurityEventCreateManyInput[] = []
+    const eventsToTouch: string[] = []
+
+    for (const [fingerprint, candidate] of candidates) {
+      const { type, policyId, severity, message, data, refresh } = candidate
+      const existing = known.get(fingerprint)
+      if (!existing) {
+        eventsToCreate.push({ machineId, policyId, type, severity, message, data, fingerprint })
+      } else if (refresh) {
         await prisma.securityEvent.update({
-          where: { id: existingVulnerabilityEvent.id },
-          data: {
-            severity: eventSeverity,
-            message: vulnMessage,
-            data: vulnerabilityData,
-            updatedAt: new Date()
-          }
+          where: { id: existing.id },
+          data: { severity, message, data, updatedAt: new Date() }
         })
-        eventsToUpdate.push(existingVulnerabilityEvent.id)
-      } else {
-        eventsToCreate.push({
-          machineId,
-          policyId: null,
-          type: 'vulnerability',
-          severity: eventSeverity,
-          message: vulnMessage,
-          data: vulnerabilityData
-        })
+      } else if (type !== 'integrity' || Date.now() - existing.updatedAt.getTime() >= INTEGRITY_COOLDOWN_MS) {
+        eventsToTouch.push(existing.id)
       }
     }
 
     // Update timestamps of existing events that were re-detected
-    if (eventsToUpdate.length > 0) {
+    for (let i = 0; i < eventsToTouch.length; i += WRITE_CHUNK) {
       await prisma.securityEvent.updateMany({
-        where: { id: { in: eventsToUpdate } },
+        where: { id: { in: eventsToTouch.slice(i, i + WRITE_CHUNK) } },
         data: { updatedAt: new Date() }
       })
     }
 
-    if (eventsToCreate.length > 0) {
-      // Batch create events in a transaction, then emit real-time updates
-      const createdEvents = await prisma.$transaction(
-        eventsToCreate.map(evtData => prisma.securityEvent.create({ data: evtData }))
-      )
-      
+    for (let i = 0; i < eventsToCreate.length; i += WRITE_CHUNK) {
+      const createdEvents = await prisma.securityEvent.createManyAndReturn({
+        data: eventsToCreate.slice(i, i + WRITE_CHUNK),
+        select: { id: true, type: true, severity: true, message: true, createdAt: true }
+      })
       for (const newEvent of createdEvents) {
         realtimeEvents.emitSecurityEvent(machineId, {
           id: newEvent.id,

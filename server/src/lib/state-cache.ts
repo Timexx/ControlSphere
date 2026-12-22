@@ -49,6 +49,8 @@ export interface CachedMachine {
   highestSeverity: string | null
 }
 
+const SEVERITY_ORDER: Record<string, number> = { info: 0, low: 1, medium: 2, high: 3, critical: 4 }
+
 // ── Singleton store ────────────────────────────────────────────────────
 const globalForCache = globalThis as unknown as { __stateCache?: StateCache }
 
@@ -110,9 +112,10 @@ class StateCache {
       prisma.port.findMany({
         select: { machineId: true, port: true, proto: true, service: true, state: true },
       }),
-      prisma.securityEvent.findMany({
+      prisma.securityEvent.groupBy({
+        by: ['machineId', 'severity'],
         where: { status: { in: ['open', 'ack'] } },
-        select: { machineId: true, severity: true },
+        _count: { _all: true },
       }),
     ])
 
@@ -139,15 +142,14 @@ class StateCache {
       portMap.set(p.machineId, list)
     }
 
-    const sevOrder: Record<string, number> = { info: 0, low: 1, medium: 2, high: 3, critical: 4 }
     const eventMap = new Map<string, { count: number; highest: string }>()
-    for (const evt of openEvents) {
-      const cur = eventMap.get(evt.machineId) ?? { count: 0, highest: 'info' }
-      cur.count += 1
-      if ((sevOrder[evt.severity] ?? 0) > (sevOrder[cur.highest] ?? 0)) {
-        cur.highest = evt.severity
+    for (const row of openEvents) {
+      const cur = eventMap.get(row.machineId) ?? { count: 0, highest: 'info' }
+      cur.count += row._count._all
+      if ((SEVERITY_ORDER[row.severity] ?? 0) > (SEVERITY_ORDER[cur.highest] ?? 0)) {
+        cur.highest = row.severity
       }
-      eventMap.set(evt.machineId, cur)
+      eventMap.set(row.machineId, cur)
     }
 
     // Populate cache
@@ -263,19 +265,20 @@ export async function refreshSecurityCacheForMachine(
   prisma: PrismaClient,
   machineId: string,
 ): Promise<void> {
-  const sevOrder: Record<string, number> = { info: 0, low: 1, medium: 2, high: 3, critical: 4 }
-
-  const openEvents = await prisma.securityEvent.findMany({
+  const groups = await prisma.securityEvent.groupBy({
+    by: ['severity'],
     where: { machineId, status: { in: ['open', 'ack'] } },
-    select: { severity: true },
+    _count: { _all: true },
   })
 
+  let count = 0
   let highest: string | null = null
-  for (const evt of openEvents) {
-    if (highest === null || (sevOrder[evt.severity] ?? 0) > (sevOrder[highest] ?? 0)) {
-      highest = evt.severity
+  for (const { severity, _count } of groups) {
+    count += _count._all
+    if (highest === null || (SEVERITY_ORDER[severity] ?? 0) > (SEVERITY_ORDER[highest] ?? 0)) {
+      highest = severity
     }
   }
 
-  stateCache.refreshSecurityEvents(machineId, openEvents.length, highest)
+  stateCache.refreshSecurityEvents(machineId, count, highest)
 }

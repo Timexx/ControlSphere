@@ -11,21 +11,15 @@ export async function GET(
   const guard = await guardMachineAccess(id, 'read')
   if (!guard.ok) return guard.response
   try {
-    // Fast path: serve base data from cache, enrich with commands/links/disks from DB
+    // Fast path: serve everything but the links from the cache
     const cached = stateCache.ready ? stateCache.getMachine(id) : null
     if (cached) {
-      const [commands, links, latestMetric] = await Promise.all([
-        prisma.command.findMany({
-          where: { machineId: id },
-          orderBy: { createdAt: 'desc' },
-          take: 20,
-        }),
+      const [links, latestMetric] = await Promise.all([
         prisma.machineLink.findMany({
           where: { machineId: id },
           orderBy: { createdAt: 'desc' },
         }),
-        // Load latest metric with disks array
-        prisma.metric.findFirst({
+        cached.latestMetric ?? prisma.metric.findFirst({
           where: { machineId: id },
           orderBy: { timestamp: 'desc' },
           select: {
@@ -41,30 +35,7 @@ export async function GET(
           },
         }),
       ])
-      
-      // Merge cached aggregates with DB disks array
-      const metricsWithDisks = cached.latestMetric ? {
-        cpuUsage: cached.latestMetric.cpuUsage,
-        ramUsage: cached.latestMetric.ramUsage,
-        ramTotal: cached.latestMetric.ramTotal,
-        ramUsed: cached.latestMetric.ramUsed,
-        diskUsage: cached.latestMetric.diskUsage,
-        diskTotal: cached.latestMetric.diskTotal,
-        diskUsed: cached.latestMetric.diskUsed,
-        disks: cached.latestMetric.disks,
-        uptime: cached.latestMetric.uptime,
-      } : (latestMetric ? {
-        cpuUsage: latestMetric.cpuUsage,
-        ramUsage: latestMetric.ramUsage,
-        ramTotal: latestMetric.ramTotal,
-        ramUsed: latestMetric.ramUsed,
-        diskUsage: latestMetric.diskUsage,
-        diskTotal: latestMetric.diskTotal,
-        diskUsed: latestMetric.diskUsed,
-        disks: latestMetric.disks,
-        uptime: latestMetric.uptime,
-      } : null)
-      
+
       return NextResponse.json({
         machine: {
           id: cached.id,
@@ -78,8 +49,7 @@ export async function GET(
           notes: cached.notes,
           createdAt: cached.createdAt,
           updatedAt: cached.updatedAt,
-          metrics: metricsWithDisks ? [metricsWithDisks] : [],
-          commands,
+          metrics: latestMetric ? [latestMetric] : [],
           ports: cached.ports,
           links,
         },
@@ -116,10 +86,6 @@ export async function GET(
             disks: true,
             uptime: true
           }
-        },
-        commands: {
-          orderBy: { createdAt: 'desc' },
-          take: 20,
         },
         ports: {
           orderBy: [

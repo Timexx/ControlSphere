@@ -5,6 +5,7 @@ import { realtimeEvents } from '@/lib/realtime-events'
 import { refreshSecurityCacheForMachine } from '@/lib/state-cache'
 import { classifyIntegritySeverity } from '@/lib/integrity-severity'
 import { shouldIgnoreIntegrityEvent, extractPathFromMessage } from '@/lib/integrity-filters'
+import { eventFingerprint, findEventsByFingerprint, normalizeFingerprint } from '@/lib/event-fingerprint'
 
 interface SecurityEventInput {
   type: string
@@ -15,6 +16,14 @@ interface SecurityEventInput {
 }
 
 const INTEGRITY_COOLDOWN_MS = 30 * 60 * 1000 // 30 minutes to avoid log churn during scans
+
+function describe(event: SecurityEventInput): { path: string | undefined; fingerprint: string } {
+  const path = (event.data?.path as string | undefined) || extractPathFromMessage(event.message)
+  const sourceIp = event.type === 'failed_auth' ? event.data?.source_ip : undefined
+  if (sourceIp) return { path, fingerprint: eventFingerprint('failed_auth', String(sourceIp)) }
+  if (event.fingerprint) return { path, fingerprint: normalizeFingerprint(String(event.fingerprint)) }
+  return { path, fingerprint: eventFingerprint(event.type, path || event.message) }
+}
 
 export async function POST(request: NextRequest) {
   try {
@@ -32,32 +41,10 @@ export async function POST(request: NextRequest) {
     let updated = 0
     let suppressed = 0
 
-    // Pre-fetch ALL existing events for this machine ONCE to avoid N+1 queries
-    const allExistingEvents = await prisma.securityEvent.findMany({
-      where: { machineId },
-      orderBy: { createdAt: 'desc' }
-    })
+    const described = events.map((event) => ({ event, ...describe(event) }))
+    const knownEvents = await findEventsByFingerprint(prisma, machineId, described.map((d) => d.fingerprint))
 
-    // Build lookup maps for fast matching
-    const eventsBySourceIp = new Map<string, typeof allExistingEvents[0]>()
-    const eventsByFingerprint = new Map<string, typeof allExistingEvents[0]>()
-    for (const evt of allExistingEvents) {
-      try {
-        const data = typeof evt.data === 'string' ? JSON.parse(evt.data) : evt.data
-        if (evt.type === 'failed_auth' && data?.source_ip) {
-          const key = `${evt.type}:${data.source_ip}`
-          if (!eventsBySourceIp.has(key)) eventsBySourceIp.set(key, evt)
-        }
-        if (data?.fingerprint) {
-          if (!eventsByFingerprint.has(data.fingerprint)) eventsByFingerprint.set(data.fingerprint, evt)
-        }
-      } catch {}
-    }
-
-    for (const event of events) {
-      const derivedPath = event.data?.path as string | undefined || extractPathFromMessage(event.message)
-      const fingerprint = event.fingerprint || (derivedPath ? `${event.type}:${derivedPath}` : `${event.type}:${event.message}`)
-
+    for (const { event, path: derivedPath, fingerprint } of described) {
       // Smart severity: classify integrity events by path instead of using agent-supplied "high"
       const effectiveSeverity = event.type === 'integrity'
         ? classifyIntegritySeverity(derivedPath)
@@ -68,21 +55,12 @@ export async function POST(request: NextRequest) {
         continue
       }
       
-      // Find existing event using pre-built maps (O(1) instead of O(N))
-      let existingEvent = null
-      
-      if (event.type === 'failed_auth' && event.data?.source_ip) {
-        existingEvent = eventsBySourceIp.get(`${event.type}:${event.data.source_ip}`) || null
-      }
-      if (!existingEvent) {
-        existingEvent = eventsByFingerprint.get(fingerprint) || null
-      }
+      const existingEvent = knownEvents.get(fingerprint)
 
       if (existingEvent) {
         const cooldownActive =
           event.type === 'integrity' &&
-          existingEvent.updatedAt &&
-          Date.now() - new Date(existingEvent.updatedAt).getTime() < INTEGRITY_COOLDOWN_MS
+          Date.now() - existingEvent.updatedAt.getTime() < INTEGRITY_COOLDOWN_MS
 
         if (cooldownActive && existingEvent.status === 'open') {
           suppressed++
@@ -101,6 +79,7 @@ export async function POST(request: NextRequest) {
             message: event.message,
             severity: effectiveSeverity,
             data: JSON.stringify({ ...event.data, path: derivedPath, fingerprint }),
+            fingerprint,
             status: newStatus,
             updatedAt: new Date()
           }
@@ -110,7 +89,6 @@ export async function POST(request: NextRequest) {
         // Don't emit WebSocket event for updates - the event already exists in the UI
         // and emitting would cause duplicate counting
       } else {
-        // Create new event (no need to resolve old ones since we search all events now)
         const newEvent = await prisma.securityEvent.create({
           data: {
             machineId,
@@ -118,9 +96,11 @@ export async function POST(request: NextRequest) {
             severity: effectiveSeverity,
             message: event.message,
             data: JSON.stringify({ ...event.data, path: derivedPath, fingerprint }),
+            fingerprint,
             status: 'open'
           }
         })
+        knownEvents.set(fingerprint, newEvent)
         created++
 
         // Emit new event
