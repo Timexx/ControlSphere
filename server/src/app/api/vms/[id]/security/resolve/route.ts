@@ -58,7 +58,7 @@ export async function POST(
   }
 }
 
-// PATCH: Mark a single event or batch of events as resolved
+// PATCH: Set the status of the given events ({ eventIds }) or of all open ones ({ all: true })
 export async function PATCH(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
@@ -67,21 +67,28 @@ export async function PATCH(
     const { id: machineId } = await params
     const guard = await guardMachineAccess(machineId, 'write')
     if (!guard.ok) return guard.response
-    const body = await request.json()
-    const eventIds = body.eventIds as string[] | undefined
-    const status = body.status as string || 'resolved'
+    const body = await request.json().catch(() => ({}))
+    const all = body?.all === true
+    const eventIds: unknown = body?.eventIds
+    const status = (body?.status as string) || 'resolved'
 
     if (!['resolved', 'ack', 'open'].includes(status)) {
       return NextResponse.json({ error: 'Invalid status' }, { status: 400 })
     }
 
+    // An empty selection must never mean "everything"
+    const validIds = Array.isArray(eventIds) && eventIds.length > 0 && eventIds.every((id) => typeof id === 'string' && id)
+    if (all ? eventIds !== undefined : !validIds) {
+      return NextResponse.json({ error: 'Provide a non-empty eventIds list or all: true' }, { status: 400 })
+    }
+
     let result
-    if (eventIds && eventIds.length > 0) {
+    if (!all) {
       // Update specific events
       result = await prisma.securityEvent.updateMany({
         where: {
           machineId,
-          id: { in: eventIds }
+          id: { in: eventIds as string[] }
         },
         data: {
           status,
