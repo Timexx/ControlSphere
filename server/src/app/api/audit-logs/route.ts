@@ -1,65 +1,96 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getSession } from '@/lib/auth'
+import type { Prisma } from '@prisma/client'
+import { AREA_ACTIONS } from '@/lib/audit-areas'
+import { escapeLike, parseEnumList, parseLimit } from '@/lib/pagination'
 import { prisma } from '@/lib/prisma'
+import { guardRole } from '@/lib/route-guards'
+import { AUDIT_AREAS, AUDIT_SEVERITIES, type AuditEntry, type AuditPage, type AuditSeverity } from '@/types/audit'
 
-// Helper: Parse filters from query
-function parseFilters(req: NextRequest) {
-  const { searchParams } = new URL(req.url)
-  return {
-    userId: searchParams.get('userId') || undefined,
-    machineId: searchParams.get('machineId') || undefined,
-    action: searchParams.get('action') || undefined,
-    eventType: searchParams.get('eventType') || undefined,
-    severity: searchParams.get('severity') || undefined,
-    from: searchParams.get('from') ? new Date(searchParams.get('from')!) : undefined,
-    to: searchParams.get('to') ? new Date(searchParams.get('to')!) : undefined,
-    limit: searchParams.get('limit') ? Math.min(Number(searchParams.get('limit')), 100) : 50,
-    offset: searchParams.get('offset') ? Number(searchParams.get('offset')) : 0,
+export const dynamic = 'force-dynamic'
+
+const SEARCH_MAX = 100
+
+const invalid = (field: string) => NextResponse.json({ error: `Invalid ${field}` }, { status: 400 })
+
+function parseDate(raw: string | null): Date | null | undefined {
+  if (raw === null) return undefined
+  const date = new Date(raw)
+  return Number.isNaN(date.getTime()) ? null : date
+}
+
+function parseDetails(raw: string | null): AuditEntry['details'] {
+  if (!raw) return null
+  try {
+    const value: unknown = JSON.parse(raw)
+    return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : raw
+  } catch {
+    return raw
   }
 }
 
-export async function GET(req: NextRequest) {
-  // Secure: Only logged-in users (admins) can access
-  const session = await getSession()
-  if (!session?.user) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+/**
+ * GET /api/audit-logs, admins only: it names all users and all machines.
+ * Users see the history of their machines on the machine page.
+ */
+export async function GET(request: NextRequest) {
+  const guard = await guardRole('admin')
+  if (!guard.ok) return guard.response
+
+  const params = request.nextUrl.searchParams
+  const limit = parseLimit(params.get('limit'), 50, 200)
+  if (limit === null) return invalid('limit')
+  const areas = parseEnumList(params.get('area'), AUDIT_AREAS)
+  if (areas === null) return invalid('area')
+  const severities = parseEnumList(params.get('severity'), AUDIT_SEVERITIES)
+  if (severities === null) return invalid('severity')
+  const from = parseDate(params.get('from'))
+  if (from === null) return invalid('from')
+  const to = parseDate(params.get('to'))
+  if (to === null) return invalid('to')
+  const cursor = params.get('cursor')
+  if (cursor !== null && !/^[\w-]{1,64}$/.test(cursor)) return invalid('cursor')
+
+  const search = (params.get('q') ?? '').trim().slice(0, SEARCH_MAX)
+  const contains = { contains: escapeLike(search), mode: 'insensitive' as const }
+  const where: Prisma.AuditLogWhereInput = {
+    ...(areas.length ? { action: { in: areas.flatMap((area) => AREA_ACTIONS[area]) } } : {}),
+    // Some older entries say "warning"
+    ...(severities.length ? { severity: { in: severities.flatMap((s) => (s === 'warn' ? ['warn', 'warning'] : [s])) } } : {}),
+    ...(from || to ? { createdAt: { gte: from, lt: to } } : {}),
+    ...(search
+      ? { OR: [{ user: { username: contains } }, { machine: { hostname: contains } }, { machine: { ip: contains } }, { details: contains }] }
+      : {}),
   }
 
-  const filters = parseFilters(req)
-  const where: any = {}
-  if (filters.userId) where.userId = filters.userId
-  if (filters.machineId) where.machineId = filters.machineId
-  if (filters.action) where.action = filters.action
-  if (filters.eventType) where.eventType = filters.eventType
-  if (filters.severity) where.severity = filters.severity
-  if (filters.from || filters.to) {
-    where.createdAt = {}
-    if (filters.from) where.createdAt.gte = filters.from
-    if (filters.to) where.createdAt.lte = filters.to
+  try {
+    const [rows, total] = await Promise.all([
+      prisma.auditLog.findMany({
+        where,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take: limit + 1,
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+        select: {
+          id: true, action: true, severity: true, createdAt: true, details: true,
+          user: { select: { username: true } },
+          machine: { select: { id: true, hostname: true } },
+        },
+      }),
+      prisma.auditLog.count({ where }),
+    ])
+    const page = rows.slice(0, limit)
+    return NextResponse.json({
+      entries: page.map(({ user, severity, details, createdAt, ...row }) => ({
+        ...row,
+        createdAt: createdAt.toISOString(),
+        severity: (severity === 'warning' ? 'warn' : severity) as AuditSeverity,
+        username: user?.username ?? null,
+        details: parseDetails(details),
+      })),
+      nextCursor: rows.length > limit ? page[page.length - 1].id : null,
+      total,
+    } satisfies AuditPage)
+  } catch (error) {
+    console.error('Error fetching audit logs:', error)
+    return NextResponse.json({ error: 'Failed to fetch audit logs' }, { status: 500 })
   }
-
-  const [logs, total] = await Promise.all([
-    prisma.auditLog.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-      take: filters.limit,
-      skip: filters.offset,
-      include: {
-        machine: {
-          select: {
-            hostname: true,
-            ip: true,
-          },
-        },
-        user: {
-          select: {
-            username: true,
-          },
-        },
-      },
-    }),
-    prisma.auditLog.count({ where })
-  ])
-
-  return NextResponse.json({ logs, total, limit: filters.limit, offset: filters.offset })
 }

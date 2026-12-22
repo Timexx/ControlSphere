@@ -1,0 +1,19 @@
+import type { AuditArea } from '../types/audit'
+
+/** Which actions belong to an area. Older entries use some of the lower case names. */
+export const AREA_ACTIONS: Record<AuditArea, string[]> = {
+  access: [
+    'LOGIN', 'LOGIN_FAILED', 'LOGOUT', 'USER_LOGIN_BLOCKED', 'STEP_UP_FAILED', 'STEP_UP_REQUIRED', 'MACHINE_ACCESS_DENIED',
+    'BULK_PAGE_ACCESS', 'RATE_LIMIT_EXCEEDED', 'REPLAY_DETECTED', 'HMAC_FAILED',
+  ],
+  commands: [
+    'COMMAND_EXEC', 'COMMAND_START', 'COMMAND_END', 'SHELL_OPEN', 'SHELL_CLOSE', 'SESSION_CREATED', 'SESSION_ENDED',
+    'BULK_JOB_CREATED', 'BULK_JOB_ABORTED', 'BULK_JOB_DELETED',
+  ],
+  updates: ['AGENT_UPDATE', 'update_agent', 'SERVER_UPDATE_STARTED', 'SERVER_UPDATE_DISMISSED'],
+  checks: ['SECURITY_SCAN_TRIGGERED', 'AGENT_EVENT'],
+  admin: [
+    'USER_CREATED', 'USER_UPDATED', 'USER_DELETED', 'USER_ROLE_CHANGED', 'USER_ACTIVATED', 'USER_DEACTIVATED',
+    'USER_PASSWORD_RESET', 'USER_MACHINE_ACCESS_UPDATED', 'MACHINE_DELETED',
+  ],
+}
