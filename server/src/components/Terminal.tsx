@@ -1,18 +1,24 @@
 'use client'
 
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useTranslations } from 'next-intl'
 import { X } from 'lucide-react'
+import Button from '@/components/ui/Button'
+import IconButton from '@/components/ui/IconButton'
+import StatusDot from '@/components/ui/StatusDot'
 import type { Terminal as XTerm } from '@xterm/xterm'
 import type { FitAddon } from '@xterm/addon-fit'
 import { newRequestId } from '@/lib/request-id'
 
 interface TerminalProps {
   machineId: string
+  hostname: string
   socket: WebSocket | null
+  /** Buttons for the position, shown in the header */
+  controls?: ReactNode
   onClose: () => void
-  onAuthRequired?: () => void
+  /** Asks for the password again, resolves true once confirmed */
+  onAuthorize: () => Promise<boolean>
 }
 
 type Phase = 'connecting' | 'connected' | 'waiting' | 'ended' | 'disconnected'
@@ -52,16 +58,16 @@ const RESIZE_DEBOUNCE_MS = 100
 const AUTH_REFRESH_MS = 5 * 60_000
 const NOTICE_MS = 5_000
 
-const PHASE_DOT: Record<Phase, string> = {
-  connecting: 'bg-amber-400 animate-pulse',
-  connected: 'bg-emerald-400',
-  waiting: 'bg-amber-400 animate-pulse',
-  ended: 'bg-slate-400',
-  disconnected: 'bg-red-400',
-}
+const PHASE_DOT = {
+  connecting: 'warn',
+  connected: 'ok',
+  waiting: 'warn',
+  ended: 'off',
+  disconnected: 'crit',
+} as const satisfies Record<Phase, string>
 
 const THEME = {
-  background: '#0f161d',
+  background: '#0b0c0e',
   foreground: '#d4d4d4',
   cursor: '#ffffff',
   black: '#000000',
@@ -111,11 +117,10 @@ function closeWhenCreated(socket: WebSocket, machineId: string, requestId: strin
   socket.addEventListener('message', handle)
 }
 
-export default function Terminal({ machineId, socket, onClose, onAuthRequired }: TerminalProps) {
+export default function Terminal({ machineId, hostname, socket, controls, onClose, onAuthorize }: TerminalProps) {
   const t = useTranslations('remote.terminal')
   const tError = useTranslations('remote.error')
 
-  const [mounted, setMounted] = useState(false)
   const [ready, setReady] = useState(false)
   const [socketOpen, setSocketOpen] = useState(false)
   const [status, setStatusState] = useState<Status>({ phase: 'connecting' })
@@ -201,14 +206,10 @@ export default function Terminal({ machineId, socket, onClose, onAuthRequired }:
     answerTimerRef.current = window.setTimeout(() => fail({ type: 'noAnswer' }), ANSWER_TIMEOUT_MS)
   }, [drop, fail, setStatus])
 
-  useEffect(() => {
-    setMounted(true)
-  }, [])
-
   // The xterm instance lives as long as the component, across sockets and sessions
   useEffect(() => {
     const container = containerRef.current
-    if (!mounted || !container) return
+    if (!container) return
 
     let disposed = false
     let resizeTimer: number | undefined
@@ -225,7 +226,8 @@ export default function Terminal({ machineId, socket, onClose, onAuthRequired }:
         cursorBlink: true,
         cursorStyle: 'block',
         fontSize: 14,
-        fontFamily: 'Menlo, Monaco, "Courier New", monospace',
+        // xterm measures the characters itself and needs the resolved name
+        fontFamily: `${getComputedStyle(document.documentElement).getPropertyValue('--font-geist-mono') || 'ui-monospace'}, Menlo, monospace`,
         scrollback: 10000,
         theme: THEME,
       })
@@ -291,7 +293,7 @@ export default function Terminal({ machineId, socket, onClose, onAuthRequired }:
       setReady(false)
       cleanup()
     }
-  }, [mounted, syncSize, fail])
+  }, [syncSize, fail])
 
   useEffect(() => {
     const isLive = () => ['connecting', 'connected', 'waiting'].includes(phaseRef.current)
@@ -401,8 +403,6 @@ export default function Terminal({ machineId, socket, onClose, onAuthRequired }:
     return () => window.clearTimeout(timer)
   }, [notice])
 
-  if (!mounted) return null
-
   const errorText = (code: string) => {
     const known = ERROR_CODES.find((c) => c === code)
     return tError(known ?? 'unknown')
@@ -423,79 +423,50 @@ export default function Terminal({ machineId, socket, onClose, onAuthRequired }:
 
   const { phase, reason } = status
   const stopped = phase === 'ended' || phase === 'disconnected'
-  const signIn = authOffered && !!onAuthRequired
   const loadFailed = reason?.type === 'loadFailed'
-  const buttonClass =
-    'shrink-0 rounded-lg border border-cyan-400/40 bg-cyan-500/10 px-4 py-2 text-sm font-medium text-cyan-100 transition-colors hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-50'
 
-  // Portal on document.body so the overlay escapes the stacking contexts of the app shell
-  return createPortal(
-    <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6" style={{ zIndex: 99999 }}>
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={t('title')}
-        className="rounded-xl border border-slate-800 bg-[#0d141b] shadow-lg w-[96vw] max-w-[1600px] h-[88vh] flex flex-col overflow-hidden"
-      >
-        <div className="flex items-center justify-between gap-4 px-6 py-4 border-b border-slate-800">
-          <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1">
-            <h3 className="text-lg font-semibold text-white">{t('title')}</h3>
-            <div aria-live="polite" className="flex items-center gap-2 text-sm text-slate-300">
-              <span aria-hidden="true" className={`h-2.5 w-2.5 shrink-0 rounded-full ${PHASE_DOT[phase]}`} />
-              <span>{t(phase)}</span>
-              {notice && <span className="text-amber-300">{errorText(notice)}</span>}
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label={t('close')}
-            className="p-2 hover:bg-slate-800 rounded-lg transition-colors"
-          >
-            <X className="h-5 w-5 text-slate-400 hover:text-white" />
-          </button>
-        </div>
+  const signIn = async () => {
+    if (!(await onAuthorize())) return
+    setAuthOffered(false)
+    connect()
+  }
 
-        <div className="flex-1 min-h-0 p-4 bg-[#0f161d]">
-          <div ref={containerRef} className="h-full w-full" />
-        </div>
+  return (
+    <>
+      <header className="flex items-center gap-2.5 border-b border-edge py-2 pl-[18px] pr-2">
+        <StatusDot tone={PHASE_DOT[phase]} />
+        <b className="shrink-0 font-medium">{hostname}</b>
+        <p aria-live="polite" className="min-w-0 flex-1 truncate text-side text-mut">
+          {t(phase)}
+          {notice && <span className="ml-2 text-warn">{errorText(notice)}</span>}
+        </p>
+        {controls}
+        <IconButton label={t('close')} icon={X} onClick={onClose} />
+      </header>
 
-        {stopped && reason && (
-          <div role="status" className="flex flex-wrap items-center justify-between gap-3 border-t border-amber-400/30 bg-amber-500/10 px-6 py-3">
-            <div className="min-w-0 text-sm text-amber-100">
-              <p>
-                {reasonText(reason)}
-                {reason.type === 'exit' && reason.exitCode !== undefined && (
-                  <span className="ml-2 text-amber-200/80">{t('exitCode', { code: reason.exitCode })}</span>
-                )}
-              </p>
-              {reason.type === 'exit' && reason.error && (
-                <p className="break-words font-mono text-xs text-amber-200/80">{reason.error}</p>
-              )}
-              {!socketOpen && reason.type !== 'serverGone' && !loadFailed && <p>{t('serverGone')}</p>}
-            </div>
-            {!loadFailed && (signIn ? (
-              <button
-                type="button"
-                className={buttonClass}
-                disabled={!socketOpen}
-                onClick={() => {
-                  // Afterwards a plain reconnect; the server asks again if the sign-in was cancelled
-                  setAuthOffered(false)
-                  onAuthRequired?.()
-                }}
-              >
-                {t('signInAgain')}
-              </button>
-            ) : (
-              <button type="button" className={buttonClass} disabled={!socketOpen || !ready} onClick={connect}>
-                {t('reconnect')}
-              </button>
-            ))}
-          </div>
-        )}
+      <div className="min-h-0 flex-1 px-4 py-3">
+        <div ref={containerRef} className="h-full w-full" />
       </div>
-    </div>,
-    document.body
+
+      {stopped && reason && (
+        <div role="status" className="flex flex-wrap items-center justify-between gap-3 border-t border-edge bg-up px-[18px] py-3">
+          <div className="min-w-0 text-body">
+            <p>
+              {reasonText(reason)}
+              {reason.type === 'exit' && reason.exitCode !== undefined && (
+                <span className="ml-2 text-mut">{t('exitCode', { code: reason.exitCode })}</span>
+              )}
+            </p>
+            {reason.type === 'exit' && reason.error && (
+              <p className="break-words font-mono text-code text-mut">{reason.error}</p>
+            )}
+            {!socketOpen && reason.type !== 'serverGone' && !loadFailed && <p>{t('serverGone')}</p>}
+          </div>
+          {!loadFailed && (authOffered
+            ? <Button disabled={!socketOpen} onClick={signIn}>{t('signInAgain')}</Button>
+            : <Button disabled={!socketOpen || !ready} onClick={connect}>{t('reconnect')}</Button>)}
+        </div>
+      )}
+    </>
   )
 }

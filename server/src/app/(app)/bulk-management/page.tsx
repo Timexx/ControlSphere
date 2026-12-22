@@ -492,7 +492,7 @@ export default function BulkManagementPage() {
   useRealtimeMessages((data) => {
     if (!authenticated) return
 
-    if (data.type === 'new_machine') {
+    if (data.type === 'machine_registered') {
       setMachines((prev) => {
         if (prev.some((m) => m.id === data.machine.id)) {
           return prev

@@ -1,246 +1,102 @@
 'use client'
 
-import { useState, useEffect, useRef } from 'react'
-import { X, Copy, Check, Terminal, Monitor } from 'lucide-react'
+import { useState, type ReactNode } from 'react'
+import { Check, Loader2 } from 'lucide-react'
 import { useTranslations } from 'next-intl'
+import { useRealtimeMessages } from '@/components/RealtimeProvider'
+import { ButtonLink } from '@/components/ui/Button'
+import CodeBlock from '@/components/ui/CodeBlock'
+import Dialog from '@/components/ui/Dialog'
+import Segmented from '@/components/ui/Segmented'
+import Skeleton from '@/components/ui/Skeleton'
+import { useInstallCommands } from '@/hooks/useInstallCommands'
 
-interface AddAgentModalProps {
-  onClose: () => void
+type Platform = 'linux' | 'windows'
+
+interface NewMachine {
+  id: string
+  hostname: string
 }
 
-type PlatformTab = 'linux' | 'windows'
+function Step({ number, children }: { number: number; children: ReactNode }) {
+  return (
+    <li className="grid grid-cols-[26px_minmax(0,1fr)] gap-3">
+      <span aria-hidden className="grid h-[26px] w-[26px] place-items-center rounded-full bg-up2 text-side tabular-nums">
+        {number}
+      </span>
+      <div className="grid min-w-0 gap-2 pt-0.5">{children}</div>
+    </li>
+  )
+}
 
-export default function AddAgentModal({ onClose }: AddAgentModalProps) {
+export default function AddAgentModal({ onClose }: { onClose: () => void }) {
   const t = useTranslations('addAgentModal')
-  const [copiedKey, setCopiedKey] = useState<string | null>(null)
-  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  // null = still loading, so that no wrong command is ever shown
-  const [serverUrl, setServerUrl] = useState<string | null>(null)
-  const [platform, setPlatform] = useState<PlatformTab>('linux')
+  const commands = useInstallCommands()
+  const [platform, setPlatform] = useState<Platform>('linux')
+  const [joined, setJoined] = useState<NewMachine | null>(null)
 
-  useEffect(() => {
-    const loadServerInfo = async () => {
-      let url = window.location.origin
-      try {
-        const res = await fetch('/api/server-info')
-        if (!res.ok) throw new Error(`server-info responded with ${res.status}`)
-        const data: { url?: unknown } = await res.json()
-        if (typeof data.url !== 'string' || !data.url.trim()) {
-          throw new Error('server-info returned no url')
-        }
-        url = data.url.trim()
-      } catch (error) {
-        console.error('Failed to load server info:', error)
-      }
-      setServerUrl(url.replace(/\/+$/, ''))
-    }
-    loadServerInfo()
-  }, [])
-
-  useEffect(() => {
-    return () => {
-      if (copyTimer.current) clearTimeout(copyTimer.current)
-    }
-  }, [])
-
-  const linuxOneLiner = `curl -fsSL ${serverUrl}/install-agent.sh | sudo bash`
-  const windowsOneLiner = `irm ${serverUrl}/install-agent.ps1 | iex`
-  const oneLiner = platform === 'windows' ? windowsOneLiner : linuxOneLiner
-  const currentOneLiner = serverUrl === null ? null : oneLiner
-
-  // The port note names port 3000, so only show it if the agent really uses that port
-  const usesDefaultPort = serverUrl !== null && /:3000(\/|$)/.test(serverUrl)
-
-  const markCopied = (key: string) => {
-    if (copyTimer.current) clearTimeout(copyTimer.current)
-    setCopiedKey(key)
-    copyTimer.current = setTimeout(() => setCopiedKey(null), 2000)
-  }
-
-  const copyToClipboard = async (key: string, text: string) => {
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(text)
-        markCopied(key)
-      } else {
-        const textArea = document.createElement('textarea')
-        textArea.value = text
-        textArea.style.position = 'fixed'
-        textArea.style.left = '-999999px'
-        textArea.style.top = '-999999px'
-        document.body.appendChild(textArea)
-        textArea.focus()
-        textArea.select()
-        try {
-          if (!document.execCommand('copy')) throw new Error('execCommand returned false')
-          markCopied(key)
-        } catch (err) {
-          console.error('Fallback copy failed:', err)
-          alert(t('copyFailed'))
-        } finally {
-          document.body.removeChild(textArea)
-        }
-      }
-    } catch (err) {
-      console.error('Failed to copy:', err)
-      alert(t('copyFailed'))
-    }
-  }
+  // Sent only for a machine the server did not know before
+  useRealtimeMessages((message) => {
+    if (message.type !== 'machine_registered') return
+    const machine = message.machine as Partial<NewMachine> | undefined
+    if (machine?.id && machine.hostname) setJoined({ id: machine.id, hostname: machine.hostname })
+  })
 
   return (
-    <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
-      <div className="bg-[#0d141b] border border-slate-800 rounded-xl shadow-2xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden">
-        {/* Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800">
-          <div className="flex items-center space-x-3">
-            <div className="bg-cyan-600 p-2 rounded-lg">
-              <Terminal className="h-5 w-5 text-white" />
-            </div>
-            <div>
-              <h2 className="text-xl font-bold text-white">{t('title')}</h2>
-              <p className="text-sm text-slate-400">{t('subtitle')}</p>
-            </div>
-          </div>
-          <button
-            onClick={onClose}
-            className="p-2 hover:bg-slate-800 rounded-lg transition-colors"
-          >
-            <X className="h-5 w-5 text-slate-400" />
-          </button>
-        </div>
+    <Dialog open onClose={onClose} title={t('title')} wide>
+      <Segmented<Platform>
+        label={t('system')}
+        value={platform}
+        onChange={setPlatform}
+        full
+        options={[
+          { value: 'linux', label: 'Linux' },
+          { value: 'windows', label: 'Windows' },
+        ]}
+      />
 
-        {/* Content */}
-        <div className="flex-1 overflow-y-auto p-6">
-          {/* Platform Tabs */}
-          <div className="flex space-x-2 mb-6">
-            <button
-              onClick={() => setPlatform('linux')}
-              className={`flex items-center space-x-2 px-4 py-2 rounded-lg transition-colors text-sm font-medium ${
-                platform === 'linux'
-                  ? 'bg-cyan-600 text-white'
-                  : 'bg-slate-800 text-slate-400 hover:bg-slate-700'
-              }`}
-            >
-              <Terminal className="h-4 w-4" />
-              <span>Linux</span>
-            </button>
-            <button
-              onClick={() => setPlatform('windows')}
-              className={`flex items-center space-x-2 px-4 py-2 rounded-lg transition-colors text-sm font-medium ${
-                platform === 'windows'
-                  ? 'bg-cyan-600 text-white'
-                  : 'bg-slate-800 text-slate-400 hover:bg-slate-700'
-              }`}
-            >
-              <Monitor className="h-4 w-4" />
-              <span>Windows</span>
-            </button>
-          </div>
+      <ol className="grid gap-4">
+        <Step number={1}>
+          <p>{t(`steps.${platform}.open`)}</p>
+        </Step>
+        <Step number={2}>
+          <p>{t('steps.run')}</p>
+          {commands
+            ? <CodeBlock text={commands[platform]} label={t(`steps.${platform}.command`)} />
+            : <Skeleton className="h-[52px] rounded-control" />}
+        </Step>
+        <Step number={3}>
+          <p>{t('steps.appears')}</p>
+        </Step>
+      </ol>
 
-          {/* Quick Install */}
-          <div className="mb-6">
-            <h3 className="text-lg font-semibold text-white mb-3">
-              🚀 {t('quickInstall.title')}
-            </h3>
-            <p className="text-sm text-slate-400 mb-3">
-              {platform === 'windows'
-                ? t('quickInstall.descriptionWindows')
-                : t('quickInstall.description')}
-            </p>
-            
-            <div className="relative">
-              <pre className="bg-[#0f161d] text-cyan-300 p-4 rounded-lg overflow-x-auto text-sm border border-slate-800">
-                <code>{currentOneLiner ?? '…'}</code>
-              </pre>
-              <button
-                onClick={() => {
-                  if (currentOneLiner) copyToClipboard(platform, currentOneLiner)
-                }}
-                disabled={currentOneLiner === null}
-                className="absolute top-2 right-2 p-2 bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                {copiedKey === platform ? (
-                  <Check className="h-4 w-4 text-emerald-400" />
-                ) : (
-                  <Copy className="h-4 w-4 text-slate-300" />
-                )}
-              </button>
-            </div>
-          </div>
+      {(commands?.usesDefaultPort || platform === 'windows') && (
+        <ul className="grid gap-1 text-side text-mut">
+          {commands?.usesDefaultPort && <li>{t('notes.port')}</li>}
+          {platform === 'windows' && <li>{t('notes.windowsService')}</li>}
+        </ul>
+      )}
 
-          {/* Important Notes */}
-          <div className="p-4 bg-amber-900/20 border border-amber-700/50 rounded-lg">
-            <h4 className="font-semibold text-amber-400 mb-2">⚠️ {t('notes.title')}</h4>
-            <ul className="text-sm text-amber-300/80 space-y-1 list-disc list-inside">
-              <li>{platform === 'windows' ? t('notes.runAsAdmin') : t('notes.root')}</li>
-              <li>{t('notes.secret')}</li>
-              <li>{t('notes.dashboard')}</li>
-              {usesDefaultPort && <li>{t('notes.port')}</li>}
-              {platform === 'windows' && (
-                <li>{t('notes.windowsService')}</li>
-              )}
-            </ul>
-          </div>
-
-          {/* Windows Troubleshooting */}
-          {platform === 'windows' && (
-            <div className="mt-6 p-4 bg-slate-800/50 border border-slate-700 rounded-lg">
-              <h4 className="font-semibold text-slate-200 mb-2">🔧 {t('troubleshooting.title')}</h4>
-              <p className="text-sm text-slate-400 mb-3">{t('troubleshooting.description')}</p>
-              
-              <div className="space-y-3">
-                <div>
-                  <p className="text-xs text-slate-400 mb-1">{t('troubleshooting.viewLogs')}</p>
-                  <div className="relative">
-                    <pre className="bg-[#0f161d] text-cyan-300 p-3 rounded text-xs border border-slate-700 overflow-x-auto">
-                      <code>Get-Content C:\ProgramData\maintainer-agent\agent.log -Tail 50</code>
-                    </pre>
-                    <button
-                      onClick={() => copyToClipboard('logs', 'Get-Content C:\\ProgramData\\maintainer-agent\\agent.log -Tail 50')}
-                      className="absolute top-1 right-1 p-1.5 bg-slate-800 hover:bg-slate-700 rounded transition-colors"
-                    >
-                      {copiedKey === 'logs' ? (
-                        <Check className="h-3 w-3 text-emerald-400" />
-                      ) : (
-                        <Copy className="h-3 w-3 text-slate-300" />
-                      )}
-                    </button>
-                  </div>
-                </div>
-
-                <div>
-                  <p className="text-xs text-slate-400 mb-1">{t('troubleshooting.checkService')}</p>
-                  <div className="relative">
-                    <pre className="bg-[#0f161d] text-cyan-300 p-3 rounded text-xs border border-slate-700 overflow-x-auto">
-                      <code>Get-Service MaintainerAgent</code>
-                    </pre>
-                    <button
-                      onClick={() => copyToClipboard('service', 'Get-Service MaintainerAgent')}
-                      className="absolute top-1 right-1 p-1.5 bg-slate-800 hover:bg-slate-700 rounded transition-colors"
-                    >
-                      {copiedKey === 'service' ? (
-                        <Check className="h-3 w-3 text-emerald-400" />
-                      ) : (
-                        <Copy className="h-3 w-3 text-slate-300" />
-                      )}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-edge pt-4">
+        <div role="status" className="flex min-w-0 items-center gap-2.5">
+          {joined ? (
+            <>
+              <Check aria-hidden className="h-5 w-5 flex-none text-ok" />
+              <span className="[overflow-wrap:anywhere]">{t('connected', { hostname: joined.hostname })}</span>
+            </>
+          ) : (
+            <>
+              <Loader2 aria-hidden className="h-5 w-5 flex-none animate-spin text-mut" />
+              <span className="text-mut">{t('waiting')}</span>
+            </>
           )}
         </div>
-
-        {/* Footer */}
-        <div className="px-6 py-4 border-t border-slate-800 flex justify-end space-x-3">
-          <button
-            onClick={onClose}
-            className="px-4 py-2 text-slate-300 hover:bg-slate-800 rounded-lg transition-colors"
-          >
-            {t('close')}
-          </button>
-        </div>
+        {joined && (
+          <ButtonLink href={`/machine/${joined.id}`} variant="primary" onClick={onClose}>
+            {t('show')}
+          </ButtonLink>
+        )}
       </div>
-    </div>
+    </Dialog>
   )
 }
