@@ -14,6 +14,7 @@ import { SecureRemoteTerminalService } from './domain/services/SecureRemoteTermi
 import { orchestrator } from './lib/orchestrator'
 import { SecretEncryptionService } from './infrastructure/crypto/SecretEncryptionService'
 import { DataRetention } from './services/data-retention'
+import { MetricRollup } from './services/metric-rollup'
 import { setVulnerabilityService, VulnerabilityService } from './services/vulnerability-service'
 import { stateCache } from './lib/state-cache'
 import { updateChecker } from './lib/update-checker'
@@ -68,6 +69,8 @@ async function bootstrap(): Promise<void> {
 
   const retention = new DataRetention(prisma)
   retention.start()
+  const metricRollup = new MetricRollup(prisma)
+  metricRollup.start()
 
   // Start periodic update checker (checks GitHub every 6h, first check after 30s)
   updateChecker.startPeriodicCheck()
@@ -164,6 +167,7 @@ async function bootstrap(): Promise<void> {
     updateChecker.stopPeriodicCheck()
     vulnerabilities.stop()
     retention.stop()
+    metricRollup.stop()
     notificationService.shutdown()
 
     // Close all WebSocket connections gracefully

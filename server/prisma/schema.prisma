@@ -62,6 +62,7 @@ model Machine {
   updatedAt       DateTime @updatedAt
   
   metrics      Metric[]
+  metricRollups MetricRollup[]
   commands     Command[]
   ports        Port[]
   links        MachineLink[]
@@ -99,6 +100,30 @@ model Metric {
   timestamp   DateTime @default(now())
   
   @@index([machineId, timestamp])
+}
+
+/// Condensed metrics, written by services/metric-rollup.ts
+model MetricRollup {
+  machineId   String
+  machine     Machine  @relation(fields: [machineId], references: [id], onDelete: Cascade)
+  resolution  Int      // Minutes: 5, 60 or 1440
+  bucketStart DateTime // UTC
+  samples     Int
+  cpuAvg      Float
+  cpuMin      Float
+  cpuMax      Float
+  ramAvg      Float
+  ramMin      Float
+  ramMax      Float
+  ramTotal    Float    // GB
+  diskAvg     Float
+  diskMin     Float
+  diskMax     Float
+  diskTotal   Float    // GB
+  uptime      Int      // Seconds
+
+  @@id([machineId, resolution, bucketStart])
+  @@index([resolution, bucketStart])
 }
 
 model Command {
