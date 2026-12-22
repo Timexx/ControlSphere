@@ -49,6 +49,7 @@ describe('SecureRemoteTerminalService', () => {
   let logger: MockLogger
 
   beforeEach(() => {
+    process.env.SESSION_TOKEN_SECRET = 'unit-test-session-token-secret-0123456789'
     logger = new MockLogger()
     service = new SecureRemoteTerminalService(mockPrisma, logger)
     vi.clearAllMocks()
@@ -89,7 +90,7 @@ describe('SecureRemoteTerminalService', () => {
         const token = await service.issueSessionToken('user1', 'machine1')
 
         // Recompute signature to verify
-        const serverSecret = process.env.SESSION_TOKEN_SECRET || 'default-secret-change-me'
+        const serverSecret = process.env.SESSION_TOKEN_SECRET!
         const msgToSign = JSON.stringify({
           sessionId: token.sessionId,
           userId: token.userId,
@@ -185,7 +186,7 @@ describe('SecureRemoteTerminalService', () => {
         token.expiresAt = now + 50
         
         // Need to re-sign with new expiry time to pass validation
-        const serverSecret = process.env.SESSION_TOKEN_SECRET || 'default-secret-change-me'
+        const serverSecret = process.env.SESSION_TOKEN_SECRET!
         const msgToSign = JSON.stringify({
           sessionId: token.sessionId,
           userId: token.userId,

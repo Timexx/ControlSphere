@@ -68,10 +68,21 @@ export class SecureRemoteTerminalService {
   private readonly CLOCK_SKEW_TOLERANCE = 60 // seconds
   private readonly TOKEN_REFRESH_THRESHOLD = 60 // refresh if <60 sec left
 
+  private readonly serverSecret: string
+
   constructor(
     private readonly prisma: PrismaClient,
     private readonly logger: ILogger
   ) {
+    const serverSecret = process.env.SESSION_TOKEN_SECRET
+    if (!serverSecret || serverSecret.length < 32) {
+      throw new Error(
+        'SESSION_TOKEN_SECRET is missing or shorter than 32 characters. ' +
+        'Add it to server/.env, e.g. SESSION_TOKEN_SECRET=$(openssl rand -hex 32)'
+      )
+    }
+    this.serverSecret = serverSecret
+
     // Periodically clean up expired sessions and old nonces
     setInterval(() => this.cleanupExpiredData(), 60000)
   }
@@ -120,7 +131,6 @@ export class SecureRemoteTerminalService {
     }
 
     // Sign token with server secret (stored in .env)
-    const serverSecret = process.env.SESSION_TOKEN_SECRET || 'default-secret-change-me'
     const msgToSign = JSON.stringify({
       sessionId,
       userId,
@@ -130,7 +140,7 @@ export class SecureRemoteTerminalService {
       capabilities
     })
     token.signature = crypto
-      .createHmac('sha256', serverSecret)
+      .createHmac('sha256', this.serverSecret)
       .update(msgToSign)
       .digest('hex')
 
@@ -195,7 +205,6 @@ export class SecureRemoteTerminalService {
     }
 
     // Check signature (detect tampering)
-    const serverSecret = process.env.SESSION_TOKEN_SECRET || 'default-secret-change-me'
     const msgToSign = JSON.stringify({
       sessionId: token.sessionId,
       userId: token.userId,
@@ -205,7 +214,7 @@ export class SecureRemoteTerminalService {
       capabilities: token.capabilities
     })
     const expectedSignature = crypto
-      .createHmac('sha256', serverSecret)
+      .createHmac('sha256', this.serverSecret)
       .update(msgToSign)
       .digest('hex')
 
@@ -230,7 +239,7 @@ export class SecureRemoteTerminalService {
         capabilities: token.capabilities
       })
       token.signature = crypto
-        .createHmac('sha256', serverSecret)
+        .createHmac('sha256', this.serverSecret)
         .update(newMsgToSign)
         .digest('hex')
 
@@ -313,14 +322,6 @@ export class SecureRemoteTerminalService {
       payload: payloadString,
       nonce,
       timestamp
-    })
-
-    // Debug logging for HMAC mismatch investigation
-    this.logger.debug('HMAC_Signing_Debug', {
-      type,
-      msgToSign,
-      secretPrefix: agentSecret.substring(0, 4),
-      secretLength: agentSecret.length
     })
 
     // Compute HMAC-SHA256
