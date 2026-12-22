@@ -103,9 +103,11 @@ describe('SecretEncryptionService', () => {
       const plaintext = 'test-secret'
       const encrypted = service.encrypt(plaintext)
       
-      // Tamper with auth tag
+      // Flip the first byte: replacing certain digits changes nothing if there are none
       const parts = encrypted.split(':')
-      parts[1] = parts[1].replace(/0/g, 'f')
+      const tag = Buffer.from(parts[1], 'hex')
+      tag[0] ^= 0xff
+      parts[1] = tag.toString('hex')
       const tampered = parts.join(':')
       
       expect(() => service.decrypt(tampered)).toThrow('Decryption failed')
