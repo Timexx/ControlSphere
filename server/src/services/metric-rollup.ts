@@ -100,6 +100,8 @@ export class MetricRollup {
     return row?.ms ?? null
   }
 
+  // One index range per machine: with a list of machines in one condition,
+  // PostgreSQL 17 read the whole index (12 s instead of 0.04 s).
   private condenseWindow(minutes: number, from: Date, to: Date): Promise<number> {
     return this.prisma.$executeRaw`
       INSERT INTO "MetricRollup" (
@@ -107,18 +109,21 @@ export class MetricRollup {
         "cpuAvg", "cpuMin", "cpuMax", "ramAvg", "ramMin", "ramMax", "ramTotal",
         "diskAvg", "diskMin", "diskMax", "diskTotal", uptime
       )
-      SELECT "machineId", ${minutes}::int,
-        date_bin(make_interval(mins => ${minutes}::int), "timestamp", TIMESTAMP '2000-01-01') AS bucket,
-        count(*),
-        avg("cpuUsage"), min("cpuUsage"), max("cpuUsage"),
-        avg("ramUsage"), min("ramUsage"), max("ramUsage"), max("ramTotal"),
-        avg("diskUsage"), min("diskUsage"), max("diskUsage"), max("diskTotal"),
-        max(uptime)
-      FROM "Metric"
-      WHERE "machineId" = ANY (ARRAY(SELECT id FROM "Machine"))
-        AND "timestamp" >= ${from}::timestamptz AT TIME ZONE 'UTC'
-        AND "timestamp" < ${to}::timestamptz AT TIME ZONE 'UTC'
-      GROUP BY "machineId", bucket
+      SELECT m.id, ${minutes}::int, x.*
+      FROM "Machine" m
+      CROSS JOIN LATERAL (
+        SELECT date_bin(make_interval(mins => ${minutes}::int), "timestamp", TIMESTAMP '2000-01-01') AS bucket,
+          count(*),
+          avg("cpuUsage"), min("cpuUsage"), max("cpuUsage"),
+          avg("ramUsage"), min("ramUsage"), max("ramUsage"), max("ramTotal"),
+          avg("diskUsage"), min("diskUsage"), max("diskUsage"), max("diskTotal"),
+          max(uptime)
+        FROM "Metric"
+        WHERE "machineId" = m.id
+          AND "timestamp" >= ${from}::timestamptz AT TIME ZONE 'UTC'
+          AND "timestamp" < ${to}::timestamptz AT TIME ZONE 'UTC'
+        GROUP BY bucket
+      ) x
       ON CONFLICT DO NOTHING`
   }
 
