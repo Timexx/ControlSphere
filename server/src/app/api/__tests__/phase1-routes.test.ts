@@ -61,7 +61,8 @@ vi.mock('@/lib/state-cache', () => ({ refreshSecurityCacheForMachine: vi.fn() })
 vi.mock('@/lib/realtime-events', () => ({ realtimeEvents: { emitSecurityEventsResolved: vi.fn() } }))
 
 import { POST as login } from '../auth/login/route'
-import { POST as stepUp } from '../auth/step-up/route'
+import { DELETE as endStepUp, POST as stepUp } from '../auth/step-up/route'
+import { GET as sessionTime } from '../auth/session-time/route'
 import { POST as renewSession } from '../auth/renew-session/route'
 import { POST as createJob } from '../jobs/route'
 import { GET as getJob } from '../jobs/[id]/route'
@@ -283,5 +284,23 @@ describe('POST /api/server-config', () => {
     await signIn(root)
     expect((await save()).status).toBe(200)
     expect(mocks.upsertConfig).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('end of the password approval', () => {
+  it('takes effect at once and only for this session', async () => {
+    await issueSessionCookie(alice, new Request('http://localhost'), sid)
+    grantStepUp(alice.id, sid)
+    grantStepUp(alice.id, 'other-session')
+    expect((await (await sessionTime()).json()).stepUpSeconds).toBeGreaterThan(290)
+
+    expect((await endStepUp()).status).toBe(200)
+    expect(hasStepUp(alice.id, sid)).toBe(false)
+    expect(hasStepUp(alice.id, 'other-session')).toBe(true)
+    expect((await (await sessionTime()).json()).stepUpSeconds).toBe(0)
+  })
+
+  it('needs a session', async () => {
+    expect((await endStepUp()).status).toBe(401)
   })
 })

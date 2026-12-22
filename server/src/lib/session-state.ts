@@ -68,6 +68,15 @@ export function grantStepUp(userId: string, sid: string): number {
 }
 
 export function hasStepUp(userId: string, sid: string | undefined): boolean {
-  if (!sid || isSessionRevoked(sid)) return false
-  return (store.grants.get(`${userId}:${sid}`) ?? 0) > Date.now()
+  return stepUpRemainingMs(userId, sid) > 0
+}
+
+export function stepUpRemainingMs(userId: string, sid: string | undefined): number {
+  if (!sid || isSessionRevoked(sid)) return 0
+  return Math.max(0, (store.grants.get(`${userId}:${sid}`) ?? 0) - Date.now())
+}
+
+/** The user no longer needs the approval; the next critical action asks again. */
+export function revokeStepUp(userId: string, sid: string): void {
+  store.grants.delete(`${userId}:${sid}`)
 }
