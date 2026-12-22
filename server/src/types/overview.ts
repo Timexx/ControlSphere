@@ -78,3 +78,23 @@ export interface VulnerabilityPage {
   vulnerabilities: Vulnerability[]
   nextCursor: string | null
 }
+
+/** GET /api/security/sources: what an update would close, over all machines the user may see. */
+export interface SecuritySources {
+  /** Distinct vulnerabilities with an update */
+  critical: number
+  high: number
+  total: number
+  /** Distinct vulnerabilities without an update on any machine */
+  unfixed: number
+  sources: SecuritySource[]
+}
+
+export interface SecuritySource {
+  name: string
+  machineIds: string[]
+  /** Each vulnerability counted once per source, however many machines have it */
+  critical: number
+  high: number
+  total: number
+}
