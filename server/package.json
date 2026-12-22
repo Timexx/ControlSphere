@@ -5,7 +5,7 @@
   "scripts": {
     "predev": "bash scripts/build-agents-if-needed.sh || true",
     "dev": "NODE_ENV=development node server.js",
-    "build": "prisma generate && next build",
+    "build": "prisma generate && next build && node scripts/build-server.mjs",
     "start": "NODE_ENV=production node server.js",
     "lint": "next lint",
     "test": "vitest run",

@@ -66,9 +66,9 @@ ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV PORT=3000
 
-# server.js uses ts-node to compile and run src/server.ts at runtime,
-# so we need: full node_modules, TypeScript sources, tsconfig, and the
-# Next.js build output (.next).
+# server.js loads the server bundle from the build output (.next/custom-server.js);
+# node_modules provides its external packages. TypeScript sources and tsconfig
+# remain for the ts-node fallback.
 COPY --from=builder /app/node_modules   ./node_modules
 COPY --from=builder /app/package.json   ./package.json
 COPY --from=builder /app/package-lock.json ./package-lock.json

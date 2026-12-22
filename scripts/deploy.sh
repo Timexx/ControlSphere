@@ -24,9 +24,10 @@
 # Notes:
 #   * Migrations run BEFORE the service is stopped, so they must be additive
 #     (old code must keep working against the new schema).
-#   * Rollback only restores the Next.js build (.next). Server-side code under
-#     src/ is loaded from the working tree at start; if that is broken, check
-#     out the last good commit printed by this script and run it again.
+#   * A build contains the pages and the server (.next/custom-server.js), so a
+#     rollback restores both. Only a build older than the bundle still loads the
+#     server from src/ in the working tree. Installed packages, the generated
+#     Prisma client and the database are not rolled back.
 
 set -Eeuo pipefail
 
@@ -179,6 +180,7 @@ rm -rf "$STAGING"
 detach_prisma_engines
 BUILD_SHA="$HEAD_SHA" NEXT_DIST_DIR="$STAGING" npm run build
 [ -f "$STAGING/BUILD_ID" ] || fail "build produced no $STAGING/BUILD_ID"
+[ -f "$STAGING/custom-server.js" ] || fail "build produced no $STAGING/custom-server.js"
 log "build OK ($(cat "$STAGING/BUILD_ID"))"
 
 if $BUILD_ONLY; then
