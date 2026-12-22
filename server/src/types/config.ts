@@ -3,12 +3,6 @@ export interface ServerConfig {
   hostname?: string
 }
 
-export interface JwtConfig {
-  issuer: string
-  audience: string
-  expiresIn: string | number
-}
-
 export interface WebSocketUpgradeConfig {
   /** Allowed pathnames for WS upgrades, e.g. ['/api/agent', '/api/web'] */
   allowedPaths: string[]

@@ -1,8 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { orchestrator } from '@/lib/orchestrator'
 import { getSession } from '@/lib/auth'
-import { prisma } from '@/lib/prisma'
 import { createAuditEntry, AuditActions } from '@/lib/audit'
+import { canAccessMachine } from '@/lib/authorization'
+import { hasStepUp, STEP_UP_REQUIRED } from '@/lib/session-state'
+
+class TargetsDeniedError extends Error {
+  constructor(readonly machineIds: string[]) {
+    super('No access to some target machines')
+  }
+}
 
 export const dynamic = 'force-dynamic'
 
@@ -32,8 +39,7 @@ export async function POST(request: NextRequest) {
     if (!session?.user?.id) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
-    const role = (session.user as any).role || 'user'
-    if (role === 'viewer') {
+    if (session.user.role === 'viewer') {
       return NextResponse.json({ error: 'Forbidden: Viewers cannot create jobs' }, { status: 403 })
     }
 
@@ -49,6 +55,18 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Select at least one machine' }, { status: 400 })
     }
 
+    // A dry run only lists machines; running a command needs a fresh password
+    if (!body.dryRun && !hasStepUp(session.user.id, session.sid)) {
+      await createAuditEntry({
+        action: AuditActions.STEP_UP_REQUIRED,
+        userId: session.user.id,
+        severity: 'warn',
+        details: { type: 'bulk_job', channel: 'api' },
+      })
+      return NextResponse.json({ error: 'Password confirmation required', code: STEP_UP_REQUIRED }, { status: 403 })
+    }
+
+    const { id: userId, role } = session.user
     const payload = {
       name: body.name,
       description: body.description,
@@ -60,7 +78,12 @@ export async function POST(request: NextRequest) {
       dynamicQuery: body.dynamicQuery || body.query,
       strategy: body.strategy || {},
       dryRun: Boolean(body.dryRun),
-      createdByUserId: session.user.id,
+      createdByUserId: userId,
+      authorizeTargets: async (targets: { id: string }[]) => {
+        const allowed = await Promise.all(targets.map((m) => canAccessMachine(userId, role, m.id)))
+        const denied = targets.filter((_, i) => !allowed[i]).map((m) => m.id)
+        if (denied.length) throw new TargetsDeniedError(denied)
+      },
     }
 
     const result = await orchestrator.createJob(payload)
@@ -87,6 +110,19 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json(result)
   } catch (error) {
+    if (error instanceof TargetsDeniedError) {
+      const session = await getSession()
+      await createAuditEntry({
+        action: AuditActions.MACHINE_ACCESS_DENIED,
+        userId: session?.user.id,
+        severity: 'warn',
+        details: { type: 'bulk_job', machineIds: error.machineIds },
+      })
+      return NextResponse.json(
+        { error: error.message, code: 'machine_access_denied', machineIds: error.machineIds },
+        { status: 403 }
+      )
+    }
     console.error('Error creating job:', error)
     const message = error instanceof Error ? error.message : 'Failed to create job'
     return NextResponse.json({ error: message }, { status: 500 })

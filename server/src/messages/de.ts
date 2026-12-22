@@ -9,6 +9,7 @@ const messages = {
       passwordMismatch: 'Passwörter stimmen nicht überein',
       setupFailed: 'Setup fehlgeschlagen',
       loginFailed: 'Anmeldung fehlgeschlagen',
+      tooManyAttempts: 'Zu viele Versuche. Bitte in {seconds} Sekunden erneut versuchen.',
     },
     titles: {
       primary: {
@@ -976,6 +977,9 @@ const messages = {
     },
     actions: {
       LOGIN: 'Anmeldung',
+      LOGIN_FAILED: 'Anmeldung fehlgeschlagen',
+      STEP_UP_FAILED: 'Passwortbestätigung fehlgeschlagen',
+      STEP_UP_REQUIRED: 'Aktion ohne Passwortbestätigung abgelehnt',
       COMMAND_EXEC: 'Befehlsausführung',
       COMMAND_START: 'Befehl gestartet',
       COMMAND_END: 'Befehl beendet',

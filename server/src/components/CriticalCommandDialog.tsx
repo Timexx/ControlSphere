@@ -2,149 +2,7 @@
 
 import { useState, useRef, useEffect } from 'react'
 import { X, AlertTriangle, Lock, Eye, EyeOff } from 'lucide-react'
-
-// Liste kritischer Befehle die Passwort-Bestätigung erfordern
-export const CRITICAL_COMMANDS = [
-  // System (Linux)
-  'reboot',
-  'shutdown',
-  'poweroff',
-  'halt',
-  'init 0',
-  'init 6',
-  'systemctl reboot',
-  'systemctl poweroff',
-  'systemctl halt',
-  // System (Windows)
-  'shutdown /r',
-  'shutdown /s',
-  'Restart-Computer',
-  'Stop-Computer',
-  'Format-Volume',
-  'Clear-Disk',
-  'Remove-Partition',
-  // Destruktive Befehle
-  'rm -rf',
-  'rm -fr',
-  'mkfs',
-  'dd if=',
-  'wipefs',
-  'shred',
-  '> /dev/',
-  'chmod -R 000',
-  'chmod -R 777',
-  'chown -R',
-  // Service Management (kritisch)
-  'systemctl disable',
-  'systemctl mask',
-  // Netzwerk
-  'iptables -F',
-  'iptables --flush',
-  'ufw disable',
-  'firewall-cmd --panic-on',
-  // Paket Management (potentiell gefährlich)
-  'apt purge',
-  'apt remove --purge',
-  'apt autoremove --purge',
-  'yum remove',
-  'dnf remove',
-  // User Management
-  'userdel',
-  'passwd root',
-  'usermod -L root',
-]
-
-// Prüft ob ein Befehl kritisch ist
-export function isCriticalCommand(command: string): boolean {
-  const lowerCmd = command.toLowerCase().trim()
-  
-  // Spezielle Patterns die genauer geprüft werden müssen
-  const exactMatches = ['reboot', 'shutdown', 'poweroff', 'halt', 'init 0', 'init 6',
-    'restart-computer', 'stop-computer']
-  const prefixMatches = [
-    'rm -rf', 'rm -fr', 'rm -r ', 'rm -r;', 'rm --recursive',
-    'rm -Rf', 'rm -fR', 'rm -R ',
-    'mkfs', 'dd if=', 'wipefs', 'shred',
-    '> /dev/', 'chmod -R 000', 'chmod -R 777', 'chown -R',
-    'systemctl reboot', 'systemctl poweroff', 'systemctl halt',
-    'systemctl disable', 'systemctl mask',
-    'shutdown /r', 'shutdown /s', 'format-volume', 'clear-disk', 'remove-partition',
-    'iptables -F', 'iptables --flush', 'ufw disable',
-    'firewall-cmd --panic-on',
-    'apt purge', 'apt remove --purge', 'apt autoremove --purge',
-    'yum remove', 'dnf remove',
-    'userdel', 'passwd root', 'usermod -L root'
-  ]
-  
-  // Exakte Übereinstimmung oder Befehl gefolgt von Leerzeichen/Semikolon
-  for (const exact of exactMatches) {
-    if (lowerCmd === exact || 
-        lowerCmd.startsWith(exact + ' ') || 
-        lowerCmd.startsWith(exact + ';') ||
-        lowerCmd.includes(' ' + exact + ' ') ||
-        lowerCmd.includes(';' + exact + ' ') ||
-        lowerCmd.includes('&&' + exact) ||
-        lowerCmd.includes('&& ' + exact) ||
-        lowerCmd.includes('||' + exact) ||
-        lowerCmd.includes('|| ' + exact) ||
-        lowerCmd.endsWith(' ' + exact) ||
-        lowerCmd.endsWith(';' + exact)) {
-      return true
-    }
-  }
-  
-  // Prefix-Matches: Befehl muss am Anfang stehen oder nach Separator
-  for (const prefix of prefixMatches) {
-    if (lowerCmd.startsWith(prefix) ||
-        lowerCmd.includes(' ' + prefix) ||
-        lowerCmd.includes(';' + prefix) ||
-        lowerCmd.includes('&&' + prefix) ||
-        lowerCmd.includes('&& ' + prefix) ||
-        lowerCmd.includes('||' + prefix) ||
-        lowerCmd.includes('|| ' + prefix)) {
-      return true
-    }
-  }
-  
-  return false
-}
-
-// Gibt den Grund zurück, warum ein Befehl kritisch ist
-export function getCriticalReason(command: string): string {
-  const lowerCmd = command.toLowerCase().trim()
-  
-  if (lowerCmd.includes('reboot') || lowerCmd.includes('shutdown') || 
-      lowerCmd.includes('poweroff') || lowerCmd.includes('halt') ||
-      lowerCmd.includes('init 0') || lowerCmd.includes('init 6') ||
-      lowerCmd.includes('restart-computer') || lowerCmd.includes('stop-computer')) {
-    return 'System-Neustart/Herunterfahren'
-  }
-  if (lowerCmd.includes('rm -rf') || lowerCmd.includes('rm -fr')) {
-    return 'Rekursives Löschen'
-  }
-  if (lowerCmd.includes('mkfs') || lowerCmd.includes('wipefs') || lowerCmd.includes('shred')) {
-    return 'Dateisystem-Löschung'
-  }
-  if (lowerCmd.includes('dd if=')) {
-    return 'Low-Level Disk Operation'
-  }
-  if (lowerCmd.includes('iptables') || lowerCmd.includes('ufw') || lowerCmd.includes('firewall')) {
-    return 'Firewall-Änderung'
-  }
-  if (lowerCmd.includes('chmod') || lowerCmd.includes('chown')) {
-    return 'Berechtigungsänderung'
-  }
-  if (lowerCmd.includes('userdel') || lowerCmd.includes('passwd root') || lowerCmd.includes('usermod')) {
-    return 'User-Management'
-  }
-  if (lowerCmd.includes('systemctl disable') || lowerCmd.includes('systemctl mask')) {
-    return 'Service-Deaktivierung'
-  }
-  if (lowerCmd.includes('purge') || lowerCmd.includes('remove')) {
-    return 'Paket-Entfernung'
-  }
-  return 'Kritischer Systembefehl'
-}
+import { getCriticalReason } from '@/lib/critical-commands'
 
 interface CriticalCommandDialogProps {
   command: string
@@ -181,7 +39,7 @@ export default function CriticalCommandDialog({
 
     try {
       // Verifiziere Passwort über die API
-      const res = await fetch('/api/auth/verify-password', {
+      const res = await fetch('/api/auth/step-up', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password })

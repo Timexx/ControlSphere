@@ -56,7 +56,8 @@ import {
 import CommandLogDialog from '@/components/CommandLogDialog'
 import AppShell from '@/components/AppShell'
 import AddAgentModal from '@/components/AddAgentModal'
-import CriticalCommandDialog, { isCriticalCommand } from '@/components/CriticalCommandDialog'
+import CriticalCommandDialog from '@/components/CriticalCommandDialog'
+import { isCriticalCommand } from '@/lib/critical-commands'
 import TerminalAuthDialog from '@/components/TerminalAuthDialog'
 import SystemUpdateDialog from '@/components/SystemUpdateDialog'
 import {
@@ -269,19 +270,9 @@ export default function MachinePage() {
     
     const connectWebSocket = async () => {
       try {
-        // Get JWT token for WebSocket authentication
-        const tokenResponse = await fetch('/api/auth/get-ws-token')
-        if (!tokenResponse.ok) {
-          console.error('❌ Failed to get WebSocket token:', tokenResponse.status)
-          return
-        }
-        const { token } = await tokenResponse.json()
-        console.log('🔐 Got WebSocket token from /api/auth/get-ws-token')
-
         const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
         const wsHost = window.location.host
-        // Pass token in query string for WebSocket authentication
-        newSocket = new WebSocket(`${wsProtocol}//${wsHost}/ws/web?token=${encodeURIComponent(token)}`)
+        newSocket = new WebSocket(`${wsProtocol}//${wsHost}/ws/web`)
       } catch (error) {
         console.error('❌ Error connecting WebSocket:', error)
         return

@@ -1,101 +1,73 @@
 import { NextResponse } from 'next/server'
+import { randomBytes } from 'crypto'
 import { prisma } from '@/lib/prisma'
-import { verifyPassword, encrypt } from '@/lib/auth'
-import { cookies } from 'next/headers'
+import { hashPassword, issueSessionCookie, verifyPassword } from '@/lib/auth'
 import { createAuditEntry, AuditActions } from '@/lib/audit'
+import { beginAttempt, recordSuccess } from '@/lib/login-throttle'
+import { clientIp } from '@/lib/client-ip'
+
+// Unknown users are checked against this hash, so the answer takes as long as
+// for existing ones and does not reveal which accounts exist.
+const dummyHash = hashPassword(randomBytes(16).toString('hex'))
 
 export async function POST(request: Request) {
   try {
-    const body = await request.json()
-    const { username, password } = body
+    const body = await request.json().catch(() => null)
+    const username = body?.username
+    const password = body?.password
 
-    console.log('🔐 Login attempt for user:', username)
+    if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) {
+      return NextResponse.json({ error: 'Username and password are required' }, { status: 400 })
+    }
 
-    if (!username || !password) {
-      console.log('❌ Missing username or password')
+    const ip = clientIp(request)
+    const attempt = beginAttempt(ip, username)
+    if (!attempt.allowed) {
       return NextResponse.json(
-        { error: 'Username and password are required' },
-        { status: 400 }
+        { error: 'Too many attempts', code: 'too_many_attempts', retryAfterSeconds: attempt.retryAfterSeconds },
+        { status: 429, headers: { 'Retry-After': String(attempt.retryAfterSeconds) } }
       )
     }
 
-    const user = await prisma.user.findUnique({
-      where: { username },
-    })
+    const user = await prisma.user.findUnique({ where: { username } })
+    const isValid = await verifyPassword(password, user?.password ?? (await dummyHash))
 
-    if (!user) {
-      console.log('❌ User not found:', username)
-      return NextResponse.json(
-        { error: 'Invalid credentials' },
-        { status: 401 }
-      )
+    if (!user || !isValid) {
+      await createAuditEntry({
+        action: AuditActions.LOGIN_FAILED,
+        userId: user?.id ?? null,
+        severity: 'warn',
+        // Unknown names are not recorded: people type passwords into this field
+        details: { ip, reason: user ? 'wrong_password' : 'unknown_user', ...(user ? { username: user.username } : {}) },
+      })
+      return NextResponse.json({ error: 'Invalid credentials' }, { status: 401 })
     }
 
-    // Block deactivated users
+    recordSuccess(ip, username)
+
+    // Only told to someone who knows the password
     if (!user.active) {
-      console.log('❌ User deactivated:', username)
       await createAuditEntry({
         action: AuditActions.USER_LOGIN_BLOCKED,
         userId: user.id,
         severity: 'warn',
-        details: { reason: 'Account deactivated', username },
+        details: { reason: 'Account deactivated', username: user.username, ip },
       })
-      return NextResponse.json(
-        { error: 'Account is deactivated' },
-        { status: 403 }
-      )
+      return NextResponse.json({ error: 'Account is deactivated' }, { status: 403 })
     }
 
-    console.log('✓ User found:', user.username, '(id:', user.id + ')')
-    console.log('  Password hash length:', user.password?.length || 0)
-
-    const isValid = await verifyPassword(password, user.password)
-
-    console.log('  Password valid:', isValid)
-
-    if (!isValid) {
-      console.log('❌ Invalid password for user:', username)
-      return NextResponse.json(
-        { error: 'Invalid credentials' },
-        { status: 401 }
-      )
-    }
-
-    // Update last login timestamp
-    await prisma.user.update({
-      where: { id: user.id },
-      data: { lastLoginAt: new Date() },
-    })
-
-    // Login success — include role in session
-    console.log('✅ Login successful for user:', username, 'role:', user.role)
-    const expires = new Date(Date.now() + 30 * 60 * 1000) // 30 minutes
-    const session = await encrypt({
-      user: {
-        id: user.id,
-        username: user.username,
-        language: user.language ?? null,
-        role: user.role,
-      },
-      expires,
-    })
-
-    const isSecure = new URL(request.url).protocol === 'https:'
-
-    ;(await cookies()).set('session', session, {
-      expires,
-      httpOnly: true,
-      sameSite: 'lax',
-      secure: isSecure,
-      path: '/',
+    await prisma.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } })
+    await issueSessionCookie(user, request)
+    await createAuditEntry({
+      action: AuditActions.LOGIN,
+      userId: user.id,
+      severity: 'info',
+      details: { username: user.username, ip },
     })
 
     return NextResponse.json({ success: true, language: user.language })
   } catch (error) {
-    console.error('❌ Login error:', error)
-    return NextResponse.json(
-      { error: 'Internal Server Error' },
-      { status: 500 }
-    )
+    console.error('Login error:', error)
+    return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 })
   }
 }

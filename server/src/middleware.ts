@@ -61,11 +61,12 @@ function isBypassedPath(pathname: string) {
   )
 }
 
-function withLocaleCookie(response: NextResponse, locale: string) {
+function withLocaleCookie(request: NextRequest, response: NextResponse, locale: string) {
   response.cookies.set(LOCALE_COOKIE, locale, {
     path: '/',
     sameSite: 'lax',
-    secure: process.env.NODE_ENV === 'production',
+    // A secure cookie would be dropped over plain http and set again on every request
+    secure: request.nextUrl.protocol === 'https:' || request.headers.get('x-forwarded-proto') === 'https',
   })
   return response
 }
@@ -84,7 +85,7 @@ export async function middleware(request: NextRequest) {
 
   const session = sessionToken ? await decrypt(sessionToken) : null
   const preferredLocale = resolveLocale(
-    (session as any)?.user?.language ?? currentLocaleCookie,
+    session?.user?.language ?? currentLocaleCookie,
     acceptLanguage
   )
 
@@ -94,15 +95,15 @@ export async function middleware(request: NextRequest) {
   
   // Only set the cookie if it's different from the current one
   if (currentLocaleCookie !== preferredLocale) {
-    withLocaleCookie(response, preferredLocale)
+    withLocaleCookie(request, response, preferredLocale)
   }
 
   // Public routes are always allowed
   if (PUBLIC_PATHS.has(pathname)) {
     // If a logged-in user hits /login, route them home or to language setup
     if (pathname === '/login' && session) {
-      const target = (session as any)?.user?.language ? '/' : LANGUAGE_SETUP_PATH
-      return withLocaleCookie(NextResponse.redirect(new URL(target, request.url)), preferredLocale)
+      const target = session?.user?.language ? '/' : LANGUAGE_SETUP_PATH
+      return withLocaleCookie(request, NextResponse.redirect(new URL(target, request.url)), preferredLocale)
     }
     return response
   }
@@ -111,44 +112,44 @@ export async function middleware(request: NextRequest) {
     if (pathname.startsWith('/api/')) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
-    return withLocaleCookie(NextResponse.redirect(new URL('/login', request.url)), preferredLocale)
+    return withLocaleCookie(request, NextResponse.redirect(new URL('/login', request.url)), preferredLocale)
   }
 
   // Enforce admin-only routes
   if (isAdminPath(pathname)) {
-    const role = (session as any)?.user?.role
+    const role = session?.user?.role
     if (role !== 'admin') {
       if (pathname.startsWith('/api/')) {
         return NextResponse.json({ error: 'Forbidden: Admin access required' }, { status: 403 })
       }
-      return withLocaleCookie(NextResponse.redirect(new URL('/', request.url)), preferredLocale)
+      return withLocaleCookie(request, NextResponse.redirect(new URL('/', request.url)), preferredLocale)
     }
   }
 
   // Enforce viewer-blocked routes
   if (isViewerBlockedPath(pathname)) {
-    const role = (session as any)?.user?.role
+    const role = session?.user?.role
     if (role === 'viewer') {
       if (pathname.startsWith('/api/')) {
         return NextResponse.json({ error: 'Forbidden: Viewers cannot access bulk management' }, { status: 403 })
       }
-      return withLocaleCookie(NextResponse.redirect(new URL('/', request.url)), preferredLocale)
+      return withLocaleCookie(request, NextResponse.redirect(new URL('/', request.url)), preferredLocale)
     }
   }
 
   // Enforce language onboarding
-  const missingLanguage = !(session as any)?.user?.language
+  const missingLanguage = !session?.user?.language
   if (missingLanguage && !pathname.startsWith('/api/') && pathname !== LANGUAGE_SETUP_PATH) {
-    return withLocaleCookie(NextResponse.redirect(new URL(LANGUAGE_SETUP_PATH, request.url)), preferredLocale)
+    return withLocaleCookie(request, NextResponse.redirect(new URL(LANGUAGE_SETUP_PATH, request.url)), preferredLocale)
   }
   if (!missingLanguage && pathname === LANGUAGE_SETUP_PATH) {
-    return withLocaleCookie(NextResponse.redirect(new URL('/', request.url)), preferredLocale)
+    return withLocaleCookie(request, NextResponse.redirect(new URL('/', request.url)), preferredLocale)
   }
 
   // Redirect authenticated users away from /login
   if (pathname === '/login') {
     const target = missingLanguage ? LANGUAGE_SETUP_PATH : '/'
-    return withLocaleCookie(NextResponse.redirect(new URL(target, request.url)), preferredLocale)
+    return withLocaleCookie(request, NextResponse.redirect(new URL(target, request.url)), preferredLocale)
   }
 
   return response

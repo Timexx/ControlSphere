@@ -95,6 +95,9 @@ export default function LoginPage() {
         })
 
         const data = await res.json()
+        if (res.status === 429) {
+          throw new Error(t('errors.tooManyAttempts', { seconds: data.retryAfterSeconds ?? 60 }))
+        }
         if (!res.ok) {
           throw new Error(data.error || t('errors.loginFailed'))
         }

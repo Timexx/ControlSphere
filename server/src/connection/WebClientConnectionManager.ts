@@ -1,8 +1,5 @@
 import { WebSocket } from 'ws'
-import { IncomingMessage } from 'http'
-import { URL } from 'url'
 import { PrismaClient } from '@prisma/client'
-import { jwtVerify } from 'jose'
 import { ConnectionRegistry } from './ConnectionRegistry'
 import { ILogger } from '../types/logger'
 import { MessageParser } from '../protocol/parser/MessageParser'
@@ -15,6 +12,9 @@ import type { MachineAccess } from './ConnectionRegistry'
 // (which is also why lib/audit.ts cannot be used here).
 import { canAccessMachine, getAccessibleMachineIds, type UserRole } from '../lib/authorization'
 import { getAgentBinary } from '../lib/agent-manifest'
+import { isCriticalCommand } from '../lib/critical-commands'
+import { hasStepUp, isSessionLive, STEP_UP_REQUIRED } from '../lib/session-state'
+import type { WebSessionContext } from '../types/auth'
 import { randomBytes } from 'crypto'
 
 /** Rollback of a broken update can take ~3.5 min (3 × 60 s watchdog + restarts). */
@@ -42,6 +42,8 @@ interface AuthenticatedClient {
   userId: string
   username?: string
   role: UserRole
+  sid: string
+  sessionExp: number
 }
 
 /**
@@ -49,11 +51,11 @@ interface AuthenticatedClient {
  * 
  * ISO 27001 Compliance:
  * - A.14.2.1: Input Validation - All client messages validated via Protocol Layer
- * - A.14.1.2: User Identification - JWT tokens validated before connection
+ * - A.14.1.2: User Identification - session cookie and origin validated on upgrade
  * - A.13.1.3: Network segmentation - Web clients isolated from agent communication
  * 
  * Architecture:
- * Raw WebSocket Data → JWT Auth → Parser → Validator → Router → Agent Dispatch
+ * Upgrade (cookie + origin) → Parser → Validator → Router → Agent Dispatch
  */
 export class WebClientConnectionManager {
   private parser: MessageParser
@@ -100,11 +102,11 @@ export class WebClientConnectionManager {
   }
 
   /** Load role/active flag from the DB. Returns null for unknown or inactive users. */
-  private async auditDenied(userId: string, machineId: string | undefined, details: Record<string, unknown>): Promise<void> {
+  private async auditDenied(action: string, userId: string, machineId: string | undefined, details: Record<string, unknown>): Promise<void> {
     try {
       await this.prisma.auditLog.create({
         data: {
-          action: 'MACHINE_ACCESS_DENIED',
+          action,
           userId,
           machineId: machineId ?? null,
           severity: 'warn',
@@ -133,7 +135,10 @@ export class WebClientConnectionManager {
 
   private async refreshAllClients(): Promise<void> {
     for (const [ws, info] of Array.from(this.registry.listWebClientEntries())) {
-      const user = await this.loadClientUser(info.userId)
+      // Sockets outlive the cookie they were opened with: close them on logout
+      // and once the session has expired without being refreshed.
+      const live = !info.sid || isSessionLive(info.sid, info.sessionExp ?? 0)
+      const user = live ? await this.loadClientUser(info.userId) : null
       if (!user) {
         this.logger.warn('WebClientRevoked', { userId: info.userId })
         try { ws.close(1008, 'Unauthorized') } catch {}
@@ -158,6 +163,7 @@ export class WebClientConnectionManager {
     const info = this.registry.getWebClient(ws)
     const role = info?.role ?? client.role
     if (!policy.roles.includes(role)) return `role ${role} not allowed`
+    if (!isSessionLive(client.sid, client.sessionExp)) return 'session ended'
 
     if (policy.machine) {
       const machineId = typeof data?.machineId === 'string' ? data.machineId : ''
@@ -172,6 +178,11 @@ export class WebClientConnectionManager {
         if (!(await canAccessMachine(client.userId, role, machineId))) return 'no machine access'
       }
     }
+
+    // Confirmed on the server, so the dialog in the browser cannot be skipped
+    const needsStepUp =
+      type === 'spawn_terminal' || (type === 'execute_command' && isCriticalCommand(String(data?.command ?? '')))
+    if (needsStepUp && !hasStepUp(client.userId, client.sid)) return STEP_UP_REQUIRED
     return null
   }
 
@@ -218,29 +229,36 @@ export class WebClientConnectionManager {
 
   /**
    * Handle WebSocket connection from web client
-   * Protocol Layer Integration: JWT Auth → Parser → Validator → Router
+   * Protocol Layer Integration: Session → Parser → Validator → Router
    */
-  async handleConnection(ws: WebSocket, request: IncomingMessage): Promise<void> {
-    this.logger.info('WebClientConnecting', { url: request.url })
-
-    // Step 1: Authenticate via JWT
-    const token = await this.authenticate(request)
-    if (!token) {
-      this.logger.warn('WebClientAuthenticationFailed', { url: request.url })
+  async handleConnection(ws: WebSocket, context: WebSessionContext | undefined): Promise<void> {
+    // Step 1: The upgrade handler has verified cookie and origin
+    if (!context) {
+      this.logger.warn('WebClientAuthenticationFailed')
       ws.close(1008, 'Unauthorized')
       return
     }
+    // Messages sent right after opening must wait until the listener exists
+    const pausable = ws as unknown as { pause?: () => void; resume?: () => void }
+    pausable.pause?.()
 
     // Step 1b: Resolve role + machine access from the DB (user must exist and be active)
     let session: AuthenticatedClient
     try {
-      const user = await this.loadClientUser(token.userId)
+      const user = await this.loadClientUser(context.userId)
       if (!user) {
-        this.logger.warn('WebClientUserInactiveOrUnknown', { userId: token.userId })
+        this.logger.warn('WebClientUserInactiveOrUnknown', { userId: context.userId })
+        pausable.resume?.() // the close handshake needs a reading socket
         ws.close(1008, 'Unauthorized')
         return
       }
-      session = { userId: token.userId, username: user.username, role: user.role }
+      session = {
+        userId: context.userId,
+        username: user.username,
+        role: user.role,
+        sid: context.sid,
+        sessionExp: context.exp,
+      }
       const machineAccess = await this.loadMachineAccess(session.userId, session.role)
       this.registry.setWebClient(ws, {
         userId: session.userId,
@@ -248,9 +266,12 @@ export class WebClientConnectionManager {
         role: session.role,
         machineAccess,
         accessLoadedAt: Date.now(),
+        sid: session.sid,
+        sessionExp: session.sessionExp,
       })
     } catch (error) {
       this.logger.error('WebClientAuthorizationLoadFailed', { error: (error as Error).message })
+      pausable.resume?.()
       ws.close(1011, 'Internal error')
       return
     }
@@ -268,7 +289,7 @@ export class WebClientConnectionManager {
 
         const messageType = message.data?.type
         if (!messageType) {
-          this.logger.warn('WebClientMessageMissingType', { sample: JSON.stringify(message.data).slice(0, 80) })
+          this.logger.warn('WebClientMessageMissingType', { fields: Object.keys(message.data ?? {}).slice(0, 20) })
           return
         }
 
@@ -290,10 +311,21 @@ export class WebClientConnectionManager {
             reason: denied,
           })
           if (messageType !== 'terminal_input' && messageType !== 'terminal_resize') {
-            await this.auditDenied(session.userId, validationResult.data?.machineId, { reason: denied, type: messageType, channel: 'websocket' })
+            await this.auditDenied(
+              denied === STEP_UP_REQUIRED ? 'STEP_UP_REQUIRED' : 'MACHINE_ACCESS_DENIED',
+              session.userId,
+              validationResult.data?.machineId,
+              { reason: denied, type: messageType, channel: 'websocket' }
+            )
           }
           if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'error', message: 'Forbidden', requestType: messageType }))
+            ws.send(JSON.stringify({
+              type: 'error',
+              message: 'Forbidden',
+              requestType: messageType,
+              ...(denied === STEP_UP_REQUIRED ? { code: STEP_UP_REQUIRED } : {}),
+              ...(typeof message.data?.commandId === 'string' ? { commandId: message.data.commandId } : {}),
+            }))
           }
           return
         }
@@ -333,6 +365,8 @@ export class WebClientConnectionManager {
       await this.cleanupSocketSessions(ws, session.userId)
       this.registry.deleteWebClient(ws)
     })
+
+    pausable.resume?.()
   }
 
   /**
@@ -622,7 +656,7 @@ export class WebClientConnectionManager {
       this.registry.setCommandSession(commandId, machineId)
     }
 
-    this.logger.info('ExecuteCommandSecure', { machineId, commandId, command: command.slice(0, 100) })
+    this.logger.info('ExecuteCommandSecure', { machineId, commandId, commandLength: command.length })
 
     agentWs.send(
       JSON.stringify({
@@ -771,91 +805,6 @@ export class WebClientConnectionManager {
     this.logger.info('ScanTriggered', { machineId })
 
     agentWs.send(JSON.stringify({ type: 'trigger_scan', data: {} }))
-  }
-
-  /**
-   * Authenticate web client via JWT token
-   * ISO 27001 A.14.1.2: User identification and authentication
-   */
-  private async authenticate(request: IncomingMessage): Promise<{ userId: string; username?: string } | null> {
-    const token = this.extractToken(request)
-    if (!token) {
-      this.logger.warn('WebClientNoToken', { url: request.url })
-      return null
-    }
-
-    try {
-      const secret = await this.jwtSecret()
-      const { payload } = await jwtVerify(token, new TextEncoder().encode(secret), {
-        issuer:   process.env.JWT_ISSUER   || 'maintainer.local',
-        audience: process.env.JWT_AUDIENCE || 'maintainer.clients',
-      })
-
-      // Extract userId and username from token payload
-      const userId =
-        (payload as any).user?.id ||
-        (payload as any).userId ||
-        (payload as any).sub ||
-        (payload as any).user_id
-
-      const username =
-        (payload as any).user?.username ||
-        (payload as any).username ||
-        (payload as any).name ||
-        (payload as any).email
-
-      if (!userId) {
-        this.logger.warn('WebClientTokenMissingUserId', { payload: Object.keys(payload) })
-        return null
-      }
-
-      this.logger.debug('WebClientTokenVerified', { userId, username })
-      return { userId: String(userId), username: username ? String(username) : undefined }
-    } catch (error) {
-      this.logger.warn('WebClientTokenVerificationFailed', { error: (error as Error).message })
-      return null
-    }
-  }
-
-  /**
-   * Extract JWT token from request headers, query, or cookies
-   * ISO 27001 A.14.1.2: Supports multiple token delivery methods
-   */
-  private extractToken(request: IncomingMessage): string | null {
-    // Try Authorization header
-    const authHeader = request.headers['authorization']
-    if (typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')) {
-      this.logger.debug('TokenExtractedFromAuthHeader')
-      return authHeader.slice(7)
-    }
-
-    // Try query string
-    const url = request.url ? new URL(request.url, 'http://localhost') : null
-    const tokenFromQuery = url?.searchParams.get('token')
-    if (tokenFromQuery) {
-      this.logger.debug('TokenExtractedFromQuery')
-      return tokenFromQuery
-    }
-
-    // Try cookies
-    const cookieHeader = request.headers['cookie']
-    if (cookieHeader) {
-      const cookies = Object.fromEntries(cookieHeader.split(';').map((c) => c.trim().split('=')))
-      if (cookies['session']) {
-        this.logger.debug('TokenExtractedFromCookie')
-        return cookies['session']
-      }
-    }
-
-    // Try WebSocket subprotocol header
-    const protocolHeader = request.headers['sec-websocket-protocol']
-    if (typeof protocolHeader === 'string' && protocolHeader.startsWith('jwt.')) {
-      this.logger.debug('TokenExtractedFromProtocol')
-      return protocolHeader.replace(/^jwt\./, '')
-    }
-
-    this.logger.debug('NoTokenFound', { url: request.url })
-    return null
   }
 
   /**

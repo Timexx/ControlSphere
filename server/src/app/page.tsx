@@ -131,15 +131,8 @@ export default function DashboardPage() {
 
     const connectWebSocket = async () => {
       try {
-        const tokenRes = await fetch('/api/auth/get-ws-token')
-        if (!tokenRes.ok) {
-          console.error('Failed to get WebSocket token:', tokenRes.status)
-          return
-        }
-        const { token } = await tokenRes.json()
-
         const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-        const wsUrl = `${protocol}//${window.location.host}/ws/web?token=${encodeURIComponent(token)}`
+        const wsUrl = `${protocol}//${window.location.host}/ws/web`
         ws = new WebSocket(wsUrl)
         wsRef.current = ws
 

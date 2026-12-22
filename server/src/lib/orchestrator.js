@@ -177,6 +177,7 @@ class JobOrchestrator {
    */
   async dryRun(payload) {
     const targets = await this.resolveTargets(payload)
+    if (payload.authorizeTargets) await payload.authorizeTargets(targets)
     const offline = targets.filter((m) => m.status !== 'online')
     return {
       dryRun: true,
@@ -202,6 +203,8 @@ class JobOrchestrator {
     if (!targets.length) {
       throw new Error('No target machines matched the selection')
     }
+    // Checked on the resolved list, so groups and dynamic queries are covered
+    if (payload.authorizeTargets) await payload.authorizeTargets(targets)
 
     const strategyObj = this.normalizeStrategy(payload.strategy || {})
     const targetType = payload.targetType || 'adhoc'

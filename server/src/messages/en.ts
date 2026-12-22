@@ -9,6 +9,7 @@ const messages = {
       passwordMismatch: 'Passwords do not match',
       setupFailed: 'Setup failed',
       loginFailed: 'Login failed',
+      tooManyAttempts: 'Too many attempts. Please try again in {seconds} seconds.',
     },
     titles: {
       primary: {
@@ -898,6 +899,9 @@ const messages = {
     },
     actions: {
       LOGIN: 'Login',
+      LOGIN_FAILED: 'Login Failed',
+      STEP_UP_FAILED: 'Password Confirmation Failed',
+      STEP_UP_REQUIRED: 'Action Rejected: No Password Confirmation',
       COMMAND_EXEC: 'Command Execution',
       COMMAND_START: 'Command Started',
       COMMAND_END: 'Command Ended',

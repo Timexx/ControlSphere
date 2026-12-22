@@ -1,7 +1,6 @@
 import { NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
-import { hashPassword, encrypt } from '@/lib/auth'
-import { cookies } from 'next/headers'
+import { hashPassword, issueSessionCookie } from '@/lib/auth'
 
 export async function POST(request: Request) {
   try {
@@ -35,26 +34,7 @@ export async function POST(request: Request) {
     })
 
     // Auto login after setup
-    const expires = new Date(Date.now() + 30 * 60 * 1000) // 30 minutes
-    const session = await encrypt({
-      user: {
-        id: user.id,
-        username: user.username,
-        language: user.language ?? null,
-        role: user.role,
-      },
-      expires,
-    })
-
-    const isSecure = new URL(request.url).protocol === 'https:'
-
-    ;(await cookies()).set('session', session, {
-      expires,
-      httpOnly: true,
-      sameSite: 'lax',
-      secure: isSecure,
-      path: '/',
-    })
+    await issueSessionCookie(user, request)
 
     return NextResponse.json({ success: true, language: user.language })
   } catch (error) {

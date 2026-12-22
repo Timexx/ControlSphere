@@ -3,16 +3,16 @@ import { describe, expect, it, beforeEach, afterEach } from 'vitest'
 import { WebSocket } from 'ws'
 import { WebSocketUpgradeHandler } from '../WebSocketUpgradeHandler'
 import { ConsoleLogger } from '../../../types/logger'
-import { JwtAuthService } from '../../auth/JwtAuthService'
-import type { JwtConfig } from '../../../types/config'
+import type { WebSocketAuthResult } from '../../auth/WebSocketSessionAuth'
 
 const logger = new ConsoleLogger()
-const jwtConfig: JwtConfig = {
-  issuer: 'maintainer.local',
-  audience: 'maintainer.clients',
-  expiresIn: '1h'
-}
-const secret = async () => 'this_is_a_strong_secret_with_min_length_32'
+
+// Stands in for the cookie check: only the header `cookie: session=good` passes
+const auth = async (request: http.IncomingMessage): Promise<WebSocketAuthResult> =>
+  request.headers.cookie === 'session=good'
+    ? { ok: true, context: { userId: 'user-42', sid: 'sid', exp: 0 } }
+    : { ok: false, status: 401, reason: 'no valid session' }
+const goodCookie = { headers: { cookie: 'session=good' } }
 
 function startServer(): Promise<http.Server> {
   return new Promise((resolve) => {
@@ -36,11 +36,10 @@ describe('WebSocketUpgradeHandler', () => {
   })
 
   it('accepts allowed path without auth', async () => {
-    const jwt = new JwtAuthService(secret, jwtConfig, logger)
     const handler = new WebSocketUpgradeHandler(
       server,
       { allowedPaths: ['/ws/test'], requireAuth: false },
-      jwt,
+      auth,
       logger,
       {
         '/ws/test': (socket) => {
@@ -66,11 +65,10 @@ describe('WebSocketUpgradeHandler', () => {
   })
 
   it('requires auth when configured', async () => {
-    const jwt = new JwtAuthService(secret, jwtConfig, logger)
     const handler = new WebSocketUpgradeHandler(
       server,
       { allowedPaths: ['/ws/secure'], requireAuth: true },
-      jwt,
+      auth,
       logger,
       {
         '/ws/secure': (socket) => {
@@ -80,10 +78,9 @@ describe('WebSocketUpgradeHandler', () => {
     )
     handler.attach()
 
-    const token = await jwt.sign({ sub: 'user-42' })
     const address = server.address()
     const port = typeof address === 'object' && address ? address.port : 0
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/secure?token=${token}`)
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/secure`, goodCookie)
 
     const result = await new Promise<string>((resolve, reject) => {
       ws.on('message', (data) => {
@@ -97,11 +94,10 @@ describe('WebSocketUpgradeHandler', () => {
   })
 
   it('requires auth only on configured paths', async () => {
-    const jwt = new JwtAuthService(secret, jwtConfig, logger)
     const handler = new WebSocketUpgradeHandler(
       server,
       { allowedPaths: ['/ws/open', '/ws/secure'], requireAuthPaths: ['/ws/secure'] },
-      jwt,
+      auth,
       logger,
       {
         '/ws/open': (socket) => socket.send('open'),
@@ -113,7 +109,7 @@ describe('WebSocketUpgradeHandler', () => {
     const address = server.address()
     const port = typeof address === 'object' && address ? address.port : 0
 
-    // Open path should work without token
+    // Open path should work without a session
     const openWs = new WebSocket(`ws://127.0.0.1:${port}/ws/open`)
     const openResult = await new Promise<string>((resolve, reject) => {
       openWs.on('message', (data) => {
@@ -124,19 +120,18 @@ describe('WebSocketUpgradeHandler', () => {
     })
     expect(openResult).toBe('open')
 
-    // Secure path should fail without token
+    // Secure path should fail without a session
     await expect(
       new Promise((resolve, reject) => {
         const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/secure`)
-        ws.on('open', () => reject(new Error('should not open without token')))
+        ws.on('open', () => reject(new Error('should not open without a session')))
         ws.on('close', () => resolve(true))
         ws.on('error', () => resolve(true))
       })
     ).resolves.toBeTruthy()
 
-    // Secure path works with token
-    const token = await jwt.sign({ sub: 'user-99' })
-    const secureWs = new WebSocket(`ws://127.0.0.1:${port}/ws/secure?token=${token}`)
+    // Secure path works with a session
+    const secureWs = new WebSocket(`ws://127.0.0.1:${port}/ws/secure`, goodCookie)
     const secureResult = await new Promise<string>((resolve, reject) => {
       secureWs.on('message', (data) => {
         resolve(data.toString())
@@ -147,12 +142,11 @@ describe('WebSocketUpgradeHandler', () => {
     expect(secureResult).toBe('secure')
   })
 
-  it('rejects upgrade when token missing and auth required', async () => {
-    const jwt = new JwtAuthService(secret, jwtConfig, logger)
+  it('rejects upgrade when the session is missing and auth required', async () => {
     const handler = new WebSocketUpgradeHandler(
       server,
       { allowedPaths: ['/ws/secure'], requireAuth: true },
-      jwt,
+      auth,
       logger,
       { '/ws/secure': () => {} }
     )
@@ -164,7 +158,7 @@ describe('WebSocketUpgradeHandler', () => {
     await expect(
       new Promise((resolve, reject) => {
         const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/secure`)
-        ws.on('open', () => reject(new Error('should not open without token')))
+        ws.on('open', () => reject(new Error('should not open without a session')))
         ws.on('close', () => resolve(true))
         ws.on('error', () => resolve(true))
       })
@@ -172,11 +166,10 @@ describe('WebSocketUpgradeHandler', () => {
   })
 
   it('rejects unknown path', async () => {
-    const jwt = new JwtAuthService(secret, jwtConfig, logger)
     const handler = new WebSocketUpgradeHandler(
       server,
       { allowedPaths: ['/ws/test'], requireAuth: false },
-      jwt,
+      auth,
       logger,
       {}
     )

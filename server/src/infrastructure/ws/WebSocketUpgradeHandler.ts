@@ -1,17 +1,17 @@
 import { IncomingMessage, Server as HttpServer } from 'http'
 import { URL } from 'url'
 import { WebSocket, WebSocketServer } from 'ws'
-import { AuthContext } from '../../types/auth'
+import type { WebSessionContext } from '../../types/auth'
 import { WebSocketUpgradeConfig } from '../../types/config'
 import { ILogger } from '../../types/logger'
-import { IJwtAuthService } from '../auth/JwtAuthService'
+import type { WebSocketAuthResult } from '../auth/WebSocketSessionAuth'
 
 type UpgradeFallback = (request: IncomingMessage, socket: import('net').Socket, head: Buffer) => void
 
 export type WebSocketRouteHandler = (
   socket: WebSocket,
   request: IncomingMessage,
-  context?: AuthContext
+  context?: WebSessionContext
 ) => void | Promise<void>
 
 export class WebSocketUpgradeHandler {
@@ -20,7 +20,7 @@ export class WebSocketUpgradeHandler {
   constructor(
     private readonly server: HttpServer,
     private readonly config: WebSocketUpgradeConfig,
-    private readonly jwtAuthService: IJwtAuthService,
+    private readonly authenticate: (request: IncomingMessage) => Promise<WebSocketAuthResult>,
     private readonly logger: ILogger,
     private readonly routes: Record<string, WebSocketRouteHandler>,
     private readonly fallback?: UpgradeFallback
@@ -32,7 +32,6 @@ export class WebSocketUpgradeHandler {
     this.server.on('upgrade', (request, socket: any, head) => {
       this.handleUpgrade(request, socket as import('net').Socket, head).catch((error) => {
         this.logger.error('WebSocketUpgradeFailed', {
-          url: request.url,
           error: error instanceof Error ? error.message : String(error)
         })
         socket.destroy()
@@ -61,7 +60,17 @@ export class WebSocketUpgradeHandler {
 
     const authRequired =
       this.config.requireAuth === true || (this.config.requireAuthPaths ?? []).includes(pathname)
-    const context = authRequired ? await this.authenticate(request) : undefined
+    let context: WebSessionContext | undefined
+    if (authRequired) {
+      const result = await this.authenticate(request)
+      if (!result.ok) {
+        this.logger.warn('WebSocketUpgradeUnauthorized', { pathname, status: result.status, reason: result.reason })
+        const text = result.status === 403 ? 'Forbidden' : 'Unauthorized'
+        socket.end(`HTTP/1.1 ${result.status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
+        return
+      }
+      context = result.context
+    }
     const handler = this.routes[pathname]
 
     if (!handler) {
@@ -82,33 +91,5 @@ export class WebSocketUpgradeHandler {
     })
 
     this.logger.info('WebSocketUpgradeAccepted', { pathname })
-  }
-
-  private async authenticate(request: IncomingMessage): Promise<AuthContext> {
-    const token = this.extractToken(request)
-    if (!token) {
-      throw new Error('Missing token')
-    }
-
-    const context = await this.jwtAuthService.verify(token)
-    return context
-  }
-
-  private extractToken(request: IncomingMessage): string | null {
-    const authHeader = request.headers['authorization']
-    if (typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')) {
-      return authHeader.slice(7)
-    }
-
-    const url = request.url ? new URL(request.url, 'http://localhost') : null
-    const tokenFromQuery = url?.searchParams.get('token')
-    if (tokenFromQuery) return tokenFromQuery
-
-    const protocolHeader = request.headers['sec-websocket-protocol']
-    if (typeof protocolHeader === 'string' && protocolHeader.startsWith('jwt.')) {
-      return protocolHeader.replace(/^jwt\./, '')
-    }
-
-    return null
   }
 }

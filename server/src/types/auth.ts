@@ -1,14 +1,7 @@
-export interface TokenPayload {
-  sub: string
-  role?: string
-  machineId?: string
-  sessionId?: string
-  exp?: number
-  iat?: number
-  [key: string]: unknown
-}
-
-export interface AuthContext {
-  token: string
-  payload: TokenPayload
+/** Login session behind a browser WebSocket. */
+export interface WebSessionContext {
+  userId: string
+  sid: string
+  /** Expiry of the cookie used for the upgrade (Unix seconds) */
+  exp: number
 }

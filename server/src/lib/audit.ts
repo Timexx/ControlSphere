@@ -48,9 +48,7 @@ export async function createAuditEntry(entry: AuditEntry): Promise<void> {
       },
     })
 
-    // Broadcast to connected WebSocket clients
-    const listenerCount = (realtimeEvents as any).listenerCount?.('audit_log') ?? '?'
-    console.log(`[audit] emitting audit_log: action=${log.action} listeners=${listenerCount}`)
+    // Broadcast to connected WebSocket clients (admins only, see ConnectionRegistry)
     realtimeEvents.emitAuditLog(machineId ?? '', {
       id: log.id,
       action: log.action,
@@ -82,6 +80,9 @@ export const AuditActions = {
 
   // Existing actions
   LOGIN: 'LOGIN',
+  LOGIN_FAILED: 'LOGIN_FAILED',
+  STEP_UP_FAILED: 'STEP_UP_FAILED',
+  STEP_UP_REQUIRED: 'STEP_UP_REQUIRED',
   COMMAND_EXEC: 'COMMAND_EXEC',
   SHELL_OPEN: 'SHELL_OPEN',
   SHELL_CLOSE: 'SHELL_CLOSE',

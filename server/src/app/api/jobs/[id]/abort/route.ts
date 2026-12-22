@@ -10,7 +10,7 @@ export async function POST(
   const { id } = await params
   const session = await getSession()
   if (!session?.user?.id) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-  const role = (session.user as any).role || 'user'
+  const role = session.user.role
   if (role === 'viewer') return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
 
   if (role === 'user') {
@@ -18,7 +18,8 @@ export async function POST(
       where: { id },
       select: { createdByUserId: true }
     })
-    if (job?.createdByUserId && job.createdByUserId !== session.user.id) {
+    // Jobs without a creator belong to nobody but the admins
+    if (job?.createdByUserId !== session.user.id) {
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
     }
   }

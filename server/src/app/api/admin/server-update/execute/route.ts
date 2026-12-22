@@ -2,48 +2,21 @@ import { NextRequest, NextResponse } from 'next/server'
 import { spawn } from 'child_process'
 import fs from 'fs'
 import path from 'path'
-import { prisma } from '@/lib/prisma'
-import { verifyPassword, decrypt } from '@/lib/auth'
+import { confirmPassword } from '@/lib/confirm-password'
+import { guardRole } from '@/lib/route-guards'
 import { createAuditEntry } from '@/lib/audit'
-import { cookies } from 'next/headers'
 import { updateChecker } from '@/lib/update-checker'
 
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json()
-    const { password } = body
+    const body = await request.json().catch(() => null)
 
-    if (!password) {
-      return NextResponse.json({ error: 'Password is required' }, { status: 400 })
-    }
-
-    // Verify session
-    const cookieStore = await cookies()
-    const session = cookieStore.get('session')?.value
-    if (!session) {
-      return NextResponse.json({ error: 'No active session' }, { status: 401 })
-    }
-
-    const payload = await decrypt(session)
-    if (!payload || !payload.user?.id) {
-      return NextResponse.json({ error: 'Invalid session' }, { status: 401 })
-    }
-
-    // Verify admin role
-    const user = await prisma.user.findUnique({
-      where: { id: payload.user.id as string },
-      select: { id: true, username: true, password: true, role: true },
-    })
-
-    if (!user || user.role !== 'admin') {
-      return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
-    }
-
-    // Verify password
-    const isValid = await verifyPassword(password, user.password)
-    if (!isValid) {
-      return NextResponse.json({ error: 'Invalid password' }, { status: 401 })
-    }
+    // Role first, so that non-admins cannot use this to test passwords
+    const guard = await guardRole('admin')
+    if (!guard.ok) return guard.response
+    const confirmed = await confirmPassword(request, body?.password)
+    if (!confirmed.ok) return confirmed.response
+    const { user } = confirmed
 
     // Resolve paths
     const installDir = path.resolve(process.cwd(), '..')

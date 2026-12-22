@@ -370,16 +370,8 @@ export default function VMSecurityDetailPage() {
     
     const connectWebSocket = async () => {
       try {
-        // Get JWT token for WebSocket authentication
-        const tokenResponse = await fetch('/api/auth/get-ws-token')
-        if (!tokenResponse.ok) {
-          console.error('Failed to get WebSocket token:', tokenResponse.status)
-          return
-        }
-        const { token } = await tokenResponse.json()
-
         const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-        const wsUrl = `${protocol}//${window.location.host}/ws/web?token=${encodeURIComponent(token)}`
+        const wsUrl = `${protocol}//${window.location.host}/ws/web`
         ws = new WebSocket(wsUrl)
 
         ws.onmessage = (event) => {
@@ -563,18 +555,9 @@ export default function VMSecurityDetailPage() {
         return
       }
 
-      // Step 2: Get JWT token for WebSocket authentication
-      const tokenResponse = await fetch('/api/auth/get-ws-token')
-      if (!tokenResponse.ok) {
-        pushToast(t('buttons.close'), 'error')
-        setScanTriggering(false)
-        return
-      }
-      const { token } = await tokenResponse.json()
-
-      // Step 3: Trigger scan via authenticated WebSocket
+      // Step 2: Trigger scan via authenticated WebSocket
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-      const wsUrl = `${protocol}//${window.location.host}/ws/web?token=${encodeURIComponent(token)}`
+      const wsUrl = `${protocol}//${window.location.host}/ws/web`
       const ws = new WebSocket(wsUrl)
       
       ws.onopen = () => {

@@ -10,7 +10,7 @@ export async function GET(
   const { id } = await params
   const session = await getSession()
   if (!session?.user?.id) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-  const role = (session.user as any).role || 'user'
+  const role = session.user.role
   if (role === 'viewer') return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
 
   try {
@@ -20,7 +20,7 @@ export async function GET(
       return NextResponse.json({ error: 'Job not found' }, { status: 404 })
     }
 
-    if (role === 'user' && (job as any).createdByUserId && (job as any).createdByUserId !== session.user.id) {
+    if (role !== 'admin' && job.createdByUserId !== session.user.id) {
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
     }
 
@@ -38,7 +38,7 @@ export async function DELETE(
   const { id } = await params
   const session = await getSession()
   if (!session?.user?.id) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-  const role = (session.user as any).role || 'user'
+  const role = session.user.role
   if (role === 'viewer') return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
 
   try {
@@ -51,7 +51,7 @@ export async function DELETE(
       return NextResponse.json({ error: 'Job not found' }, { status: 404 })
     }
 
-    if (role === 'user' && (job as any).createdByUserId && (job as any).createdByUserId !== session.user.id) {
+    if (role !== 'admin' && job.createdByUserId !== session.user.id) {
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
     }
 

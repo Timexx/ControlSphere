@@ -6,7 +6,8 @@ import { useTranslations, useLocale } from 'next-intl'
 import AddAgentModal from '@/components/AddAgentModal'
 import AppShell, { BackgroundLayers } from '@/components/AppShell'
 import StatusBadge from '@/components/StatusBadge'
-import CriticalCommandDialog, { isCriticalCommand } from '@/components/CriticalCommandDialog'
+import CriticalCommandDialog from '@/components/CriticalCommandDialog'
+import { isCriticalCommand } from '@/lib/critical-commands'
 import BulkPageAuthDialog from '@/components/BulkPageAuthDialog'
 import { cn } from '@/lib/utils'
 
@@ -105,6 +106,7 @@ export default function BulkManagementPage() {
   const liveLogsRef = useRef<Record<string, string>>({})
   const [jobLoadingDetail, setJobLoadingDetail] = useState(false)
   const [pendingCriticalJob, setPendingCriticalJob] = useState(false)
+  const [needsStepUp, setNeedsStepUp] = useState(false)
 
   const prefillFormFromJob = useCallback((job: JobSummary) => {
     const strategy = job.strategy || {}
@@ -381,59 +383,6 @@ export default function BulkManagementPage() {
     }
   }, [buildTargetPayload, bulkForm, selected])
 
-  // Wrapper für Job-Ausführung mit kritischer Befehlsprüfung
-  const handleRunJobWithCheck = useCallback(() => {
-    if (isCriticalCommand(bulkForm.command)) {
-      setPendingCriticalJob(true)
-    } else {
-      // Inline version of handleRunJob to avoid circular dependency
-      const runJob = async () => {
-        const targetPayload = buildTargetPayload()
-        const machineCount = Array.isArray((targetPayload as { machineIds?: string[] }).machineIds)
-          ? ((targetPayload as { machineIds?: string[] }).machineIds?.length || 0)
-          : 0
-        if (targetPayload.targetType === 'adhoc' && machineCount === 0) return
-
-        setBulkSubmitting(true)
-        setBulkError(null) // Reset error when starting
-        try {
-          const res = await fetch('/api/jobs', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              command: bulkForm.command,
-              mode: bulkForm.mode,
-              ...targetPayload,
-              strategy: {
-                concurrency: bulkForm.concurrency,
-                batchSize: bulkForm.batchSize,
-                waitSeconds: bulkForm.waitSeconds,
-                stopOnFailurePercent: bulkForm.stopOnFailurePercent
-              }
-            })
-          })
-          const data = await res.json()
-          if (!res.ok) {
-            throw new Error(data.error || 'Job creation failed')
-          }
-          setBulkDryRun(null)
-          clearSelection()
-          setEditingJob(null)
-          await fetchJobs()
-          if (data.id) {
-            loadJobDetail(data.id)
-          }
-        } catch (error) {
-          console.error('Job creation failed:', error)
-          setBulkError(error instanceof Error ? error.message : 'Unknown error')
-        } finally {
-          setBulkSubmitting(false)
-        }
-      }
-      runJob()
-    }
-  }, [bulkForm.command, bulkForm.mode, bulkForm.concurrency, bulkForm.batchSize, bulkForm.waitSeconds, bulkForm.stopOnFailurePercent, buildTargetPayload, clearSelection, fetchJobs, loadJobDetail])
-
   const handleRunJob = useCallback(async () => {
     const targetPayload = buildTargetPayload()
     const machineCount = Array.isArray((targetPayload as { machineIds?: string[] }).machineIds)
@@ -460,6 +409,11 @@ export default function BulkManagementPage() {
         })
       })
       const data = await res.json()
+      if (res.status === 403 && data.code === 'step_up_required') {
+        // The confirmation from opening the page is only valid for 5 minutes
+        setNeedsStepUp(true)
+        return
+      }
       if (!res.ok) {
         throw new Error(data.error || 'Job creation failed')
       }
@@ -477,6 +431,15 @@ export default function BulkManagementPage() {
       setBulkSubmitting(false)
     }
   }, [buildTargetPayload, bulkForm, clearSelection, fetchJobs, loadJobDetail])
+
+  // Kritische Befehle zeigen vorher den Warndialog
+  const handleRunJobWithCheck = useCallback(() => {
+    if (isCriticalCommand(bulkForm.command)) {
+      setPendingCriticalJob(true)
+    } else {
+      handleRunJob()
+    }
+  }, [bulkForm.command, handleRunJob])
 
   const handleAbortJob = useCallback(async (jobId: string) => {
     try {
@@ -527,15 +490,8 @@ export default function BulkManagementPage() {
 
     const connectWebSocket = async () => {
       try {
-        const tokenRes = await fetch('/api/auth/get-ws-token')
-        if (!tokenRes.ok) {
-          console.error('Failed to get WebSocket token:', tokenRes.status)
-          return
-        }
-        const { token } = await tokenRes.json()
-
         const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-        const wsUrl = `${protocol}//${window.location.host}/ws/web?token=${encodeURIComponent(token)}`
+        const wsUrl = `${protocol}//${window.location.host}/ws/web`
 
         ws = new WebSocket(wsUrl)
 
@@ -1263,6 +1219,19 @@ export default function BulkManagementPage() {
           }}
           onCancel={() => setPendingCriticalJob(false)}
         />
+      )}
+
+      {/* The server wants the password again before starting the job */}
+      {needsStepUp && (
+        <div className="fixed inset-0 z-[100] overflow-y-auto">
+          <BulkPageAuthDialog
+            onConfirm={() => {
+              setNeedsStepUp(false)
+              handleRunJob()
+            }}
+            onCancel={() => setNeedsStepUp(false)}
+          />
+        </div>
       )}
     </AppShell>
   )

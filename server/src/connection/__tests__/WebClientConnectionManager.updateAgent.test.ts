@@ -1,6 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { EventEmitter } from 'events'
-import { SignJWT } from 'jose'
 
 const mocks = vi.hoisted(() => ({
   userFindUnique: vi.fn(),
@@ -39,15 +38,6 @@ function fakeSocket(readyState = 1): any {
   return s
 }
 
-async function makeToken(): Promise<string> {
-  return new SignJWT({ user: { id: 'u1', username: 'alice' } })
-    .setProtectedHeader({ alg: 'HS256' })
-    .setIssuer('maintainer.local')
-    .setAudience('maintainer.clients')
-    .setExpirationTime('1h')
-    .sign(new TextEncoder().encode(JWT_SECRET))
-}
-
 function msgs(ws: any): any[] {
   return ws.send.mock.calls.map((c: any[]) => JSON.parse(c[0]))
 }
@@ -72,8 +62,6 @@ describe('WebClientConnectionManager update_agent', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
-    delete process.env.JWT_ISSUER
-    delete process.env.JWT_AUDIENCE
     mocks.userFindUnique.mockResolvedValue({ role: 'admin', active: true, username: 'root' })
     mocks.getAccessibleMachineIds.mockResolvedValue('all')
     mocks.canAccessMachine.mockResolvedValue(true)
@@ -124,8 +112,7 @@ describe('WebClientConnectionManager update_agent', () => {
 
   async function connect(): Promise<any> {
     const ws = fakeSocket()
-    const token = await makeToken()
-    await manager.handleConnection(ws, { url: '/ws/web', headers: { authorization: `Bearer ${token}` } } as any)
+    await manager.handleConnection(ws, { userId: 'u1', sid: 'sid-1', exp: Math.floor(Date.now() / 1000) + 1800 })
     return ws
   }
 

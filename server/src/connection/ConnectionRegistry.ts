@@ -25,6 +25,9 @@ export interface WebClientSessionInfo {
   /** Machines this client may see; refreshed periodically by the web manager. */
   machineAccess: MachineAccess
   accessLoadedAt: number
+  /** Login session behind this socket, and when its cookie expires (Unix seconds). */
+  sid?: string
+  sessionExp?: number
 }
 
 /** Extract the machine a broadcast payload belongs to (null = not machine-scoped). */
@@ -177,13 +180,16 @@ export class ConnectionRegistry {
   /**
    * Send an event to web clients. Machine-scoped events (payload has
    * `machineId` or `machine.id`) only reach clients with access to that
-   * machine; everything else goes to all authenticated clients.
+   * machine; everything else goes to all authenticated clients. Audit entries
+   * are for admins only, like the audit page.
    */
   broadcastToWebClients(data: any): void {
     const machineId = machineIdOfEvent(data)
+    const adminOnly = data?.type === 'audit_log'
     const message = JSON.stringify(data)
     for (const [ws, info] of this.webClientSessions.entries()) {
       if (ws.readyState !== WebSocket.OPEN) continue
+      if (adminOnly && info.role !== 'admin') continue
       if (machineId && info.machineAccess !== 'all' && !info.machineAccess.has(machineId)) continue
       try {
         ws.send(message)

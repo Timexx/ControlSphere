@@ -1,6 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { EventEmitter } from 'events'
-import { SignJWT } from 'jose'
 
 const mocks = vi.hoisted(() => ({
   findUnique: vi.fn(),
@@ -30,15 +29,6 @@ function fakeSocket(readyState = 1): any {
   return s
 }
 
-async function makeToken(): Promise<string> {
-  return new SignJWT({ user: { id: 'u1', username: 'alice' } })
-    .setProtectedHeader({ alg: 'HS256' })
-    .setIssuer('maintainer.local')
-    .setAudience('maintainer.clients')
-    .setExpirationTime('1h')
-    .sign(new TextEncoder().encode(SECRET))
-}
-
 function clientMessages(ws: any): any[] {
   return ws.send.mock.calls.map((c: any[]) => JSON.parse(c[0]))
 }
@@ -51,8 +41,6 @@ describe('WebClientConnectionManager security', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
-    delete process.env.JWT_ISSUER
-    delete process.env.JWT_AUDIENCE
     mocks.findUnique.mockResolvedValue({ role: 'user', active: true, username: 'alice' })
     mocks.canAccessMachine.mockResolvedValue(true)
     mocks.getAccessibleMachineIds.mockResolvedValue(['m1'])
@@ -75,8 +63,7 @@ describe('WebClientConnectionManager security', () => {
 
   async function connect(): Promise<any> {
     const ws = fakeSocket()
-    const token = await makeToken()
-    await manager.handleConnection(ws, { url: '/ws/web', headers: { authorization: `Bearer ${token}` } } as any)
+    await manager.handleConnection(ws, { userId: 'u1', sid: 'sid-1', exp: Math.floor(Date.now() / 1000) + 1800 })
     return ws
   }
 
@@ -226,9 +213,9 @@ describe('WebClientConnectionManager security', () => {
       expect(registry.getWebClient(ws)).toBeUndefined()
     })
 
-    it('closes the socket with 1008 without a token', async () => {
+    it('closes the socket with 1008 without a verified session', async () => {
       const ws = fakeSocket()
-      await manager.handleConnection(ws, { url: '/ws/web', headers: {} } as any)
+      await manager.handleConnection(ws, undefined)
       expect(ws.close).toHaveBeenCalledWith(1008, expect.any(String))
     })
   })

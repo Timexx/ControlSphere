@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import { createAuditEntry } from '@/lib/audit'
-import { decrypt } from '@/lib/auth'
-import { cookies } from 'next/headers'
+import { guardRole } from '@/lib/route-guards'
 
 export async function POST(request: NextRequest) {
+  const guard = await guardRole('admin')
+  if (!guard.ok) return guard.response
   try {
     const body = await request.json()
     const { sha } = body
@@ -20,14 +21,9 @@ export async function POST(request: NextRequest) {
     })
 
     // Audit log
-    const cookieStore = await cookies()
-    const session = cookieStore.get('session')?.value
-    const payload = session ? await decrypt(session) : null
-    const userId = (payload?.user?.id as string) ?? null
-
     await createAuditEntry({
       action: 'SERVER_UPDATE_DISMISSED',
-      userId,
+      userId: guard.user.id,
       severity: 'info',
       details: { dismissedSha: sha },
     })

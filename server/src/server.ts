@@ -3,9 +3,9 @@ import path from 'path'
 import { ConsoleLogger } from './types/logger'
 import { HttpServer } from './infrastructure/http/HttpServer'
 import { SecretKeyManager } from './infrastructure/auth/SecretKeyManager'
-import { JwtAuthService } from './infrastructure/auth/JwtAuthService'
+import { createWebSocketSessionAuth } from './infrastructure/auth/WebSocketSessionAuth'
 import { WebSocketUpgradeHandler } from './infrastructure/ws/WebSocketUpgradeHandler'
-import type { JwtConfig, ServerConfig, WebSocketUpgradeConfig } from './types/config'
+import type { ServerConfig, WebSocketUpgradeConfig } from './types/config'
 import { ConnectionRegistry } from './connection/ConnectionRegistry'
 import { AgentConnectionManager } from './connection/AgentConnectionManager'
 import { WebClientConnectionManager } from './connection/WebClientConnectionManager'
@@ -17,6 +17,7 @@ import { stateCache } from './lib/state-cache'
 import { updateChecker } from './lib/update-checker'
 import { realtimeEvents } from './lib/realtime-events'
 import { notificationService } from './lib/notification-service'
+import { stampClientIp } from './lib/client-ip'
 
 const dev = process.env.NODE_ENV !== 'production'
 const hostname = process.env.HOSTNAME || '0.0.0.0'
@@ -39,14 +40,7 @@ async function bootstrap(): Promise<void> {
   const envPath = path.join(process.cwd(), '.env')
   const secretKeyManager = new SecretKeyManager(envPath, logger)
 
-  const jwtConfig: JwtConfig = {
-    issuer: process.env.JWT_ISSUER || 'maintainer.local',
-    audience: process.env.JWT_AUDIENCE || 'maintainer.clients',
-    expiresIn: process.env.JWT_EXPIRES_IN || '1h'
-  }
-
   const secretProvider = async () => secretKeyManager.ensureJWTSecret()
-  const jwtAuthService = new JwtAuthService(secretProvider, jwtConfig, logger)
   const secretEncryption = new SecretEncryptionService(await secretProvider())
 
   // Machine-scoped events only reach clients with access to that machine.
@@ -57,7 +51,10 @@ async function bootstrap(): Promise<void> {
   const handler = app.getRequestHandler()
   const nextUpgradeHandler = (app as any).getUpgradeHandler?.()
 
-  const httpServer = new HttpServer(serverConfig, (req, res) => handler(req, res), logger)
+  const httpServer = new HttpServer(serverConfig, (req, res) => {
+    stampClientIp(req)
+    return handler(req, res)
+  }, logger)
   await httpServer.start()
   // Delay CVE mirror start by 30s so user requests are served immediately on boot
   setTimeout(() => startCveMirrorService(undefined, prisma), 30_000)
@@ -160,13 +157,18 @@ async function bootstrap(): Promise<void> {
 
   const routes = {
     '/ws/agent': (socket: any, request: any) => agentManager.handleConnection(socket, request),
-    '/ws/web': (socket: any, request: any) => webClientManager.handleConnection(socket, request)
+    '/ws/web': (socket: any, _request: any, context: any) => webClientManager.handleConnection(socket, context)
   }
+
+  const authenticateWebSocket = createWebSocketSessionAuth(async () => {
+    const config = await prisma.serverConfig.findUnique({ where: { id: 'global' }, select: { serverUrl: true } })
+    return config?.serverUrl ?? null
+  })
 
   const wsUpgrade = new WebSocketUpgradeHandler(
     httpServer.instance!,
     wsConfig,
-    jwtAuthService,
+    authenticateWebSocket,
     logger,
     routes,
     nextUpgradeHandler

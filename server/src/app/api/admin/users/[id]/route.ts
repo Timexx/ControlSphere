@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
+import { invalidateUserState } from '@/lib/user-state'
 import { getSession } from '@/lib/auth'
 import { requireAdmin } from '@/lib/authorization'
 import { createAuditEntry, AuditActions } from '@/lib/audit'
@@ -162,6 +163,8 @@ export async function PATCH(
       },
     })
 
+    invalidateUserState(id)
+
     return NextResponse.json({ user: updated })
   } catch (error: any) {
     if (error.name === 'AuthorizationError') {
@@ -202,6 +205,7 @@ export async function DELETE(
 
     // Delete user (cascades to UserMachineAccess, AuditLog.userId set to null)
     await prisma.user.delete({ where: { id } })
+    invalidateUserState(id)
 
     await createAuditEntry({
       action: AuditActions.USER_DELETED,
