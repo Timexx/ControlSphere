@@ -293,7 +293,6 @@ model VMPackage {
   scan    PackageScan? @relation(fields: [scanId], references: [id], onDelete: SetNull)
   vulnerabilityMatches VulnerabilityMatch[]
 
-  @@unique([machineId, name])
   @@unique([machineId, name, arch])
   @@index([machineId, status])
   @@index([machineId, lastSeen])
