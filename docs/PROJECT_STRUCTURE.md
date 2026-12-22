@@ -8,7 +8,9 @@ Maintainer/
 ├── .gitignore                   # Git Ignore Rules
 │
 ├── setup-server.sh              # Server Setup Script
-├── build-agent.sh               # Agent Build Script
+├── update-system.sh             # Update auf den Stand von GitHub
+├── scripts/                     # Deploy, Dienst einrichten, Protokolle
+├── deploy/                      # Docker-Profile, Vorlagen für systemd
 ├── install-agent.sh             # Agent Installation Script (für VMs)
 │
 ├── server/                      # 🌐 Next.js Web Server

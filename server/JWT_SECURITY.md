@@ -284,21 +284,6 @@ openssl rand -base64 64
 - `auth-edge.ts` verwendet nur `jose` (Edge-kompatibel)
 - Lazy loading verhindert Import zur Build-Zeit
 
-### Testen der Edge Runtime Kompatibilität
-```bash
-cd server
-node test-jwt-generation.js
-```
-
-Erwartete Ausgabe:
-```
-✅ Test 2: auth-edge.ts is Edge runtime safe (no Node.js modules)
-✅ Test 3: Uses jose (Edge runtime compatible)
-✅ Test 4: auth.ts uses lazy loading for bcrypt
-✅ Test 5: auth.ts lazy loads bcrypt with require()
-✅ Test 6: middleware.ts imports from auth-edge (correct)
-```
-
 ### Build-Test
 ```bash
 npm run build
