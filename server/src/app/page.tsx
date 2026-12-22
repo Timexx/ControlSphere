@@ -75,56 +75,59 @@ export default function DashboardPage() {
     setBulkStarted(outdatedAgents.length)
   }
 
-  const fetchMachines = useCallback(async () => {
+  // Kept across refetches so that known security values never drop back to 0
+  const securityRef = useRef(new Map<string, Pick<Machine, 'securityUpdates' | 'vulnerabilities'>>())
+
+  const withSecurity = useCallback((m: Machine): Machine => {
+    const sec = securityRef.current.get(m.id)
+    return {
+      ...m,
+      securityUpdates: sec?.securityUpdates ?? m.securityUpdates ?? 0,
+      vulnerabilities: sec?.vulnerabilities ?? m.vulnerabilities ?? { critical: 0, high: 0, medium: 0, low: 0, total: 0 }
+    }
+  }, [])
+
+  const fetchSecurity = useCallback(async () => {
     try {
-      const [res, secRes] = await Promise.all([
-        fetch('/api/machines'),
-        fetch('/api/security/overview').catch(() => null)
-      ])
+      const res = await fetch('/api/security/overview')
+      if (!res.ok) return
+      const data = await res.json()
+      for (const item of data.items || []) {
+        securityRef.current.set(item.machineId, {
+          securityUpdates: item.securityUpdates || 0,
+          vulnerabilities: item.vulnerabilities || { critical: 0, high: 0, medium: 0, low: 0, total: 0 }
+        })
+      }
+      // Only touches the two security fields; WebSocket updates in prev survive
+      setMachines((prev) => prev.map(withSecurity))
+    } catch (error) {
+      console.error('Failed to fetch security overview:', error)
+    }
+  }, [withSecurity])
+
+  const fetchMachines = useCallback(async () => {
+    // Not awaited: the machine list must not wait for the slower overview
+    void fetchSecurity()
+    try {
+      const res = await fetch('/api/machines')
 
       if (res.status === 401) {
         window.location.href = '/login'
         return
       }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
 
       const data = await res.json()
-      let securityMap = new Map<string, { securityUpdates: number; vulnerabilities: { critical: number; high: number; medium: number; low: number; total: number } }>()
-      if (secRes && secRes.ok) {
-        try {
-          const secData = await secRes.json()
-          for (const item of secData.items || []) {
-            securityMap.set(item.machineId, {
-              securityUpdates: item.securityUpdates || 0,
-              vulnerabilities: item.vulnerabilities || { critical: 0, high: 0, medium: 0, low: 0, total: 0 }
-            })
-          }
-        } catch {}
-      }
-
-      const enriched = (data.machines || []).map((m: Machine) => {
-        const sec = securityMap.get(m.id)
-        return {
-          ...m,
-          securityUpdates: sec?.securityUpdates ?? m.securityUpdates ?? 0,
-          vulnerabilities: sec?.vulnerabilities ?? m.vulnerabilities ?? { critical: 0, high: 0, medium: 0, low: 0, total: 0 }
-        }
-      })
-      setMachines(enriched)
+      setMachines((data.machines || []).map(withSecurity))
+      // Only on success, otherwise the empty state would claim there are no machines
+      setLoading(false)
     } catch (error) {
       console.error('Failed to fetch machines:', error)
-    } finally {
-      setLoading(false)
     }
-  }, [])
+  }, [fetchSecurity, withSecurity])
 
   useEffect(() => {
-    const fallbackTimer = window.setTimeout(() => {
-      setLoading(false)
-    }, 500)
-
-    fetchMachines().finally(() => {
-      clearTimeout(fallbackTimer)
-    })
+    fetchMachines()
 
     let ws: WebSocket | null = null
     let mounted = true

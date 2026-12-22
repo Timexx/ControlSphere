@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState, useCallback, useMemo } from 'react'
+import { useEffect, useState, useCallback, useMemo, useRef } from 'react'
 import Link from 'next/link'
 import { useTranslations, useLocale } from 'next-intl'
 import { ShieldAlert, ShieldCheck, ShieldHalf, Server, Clock, Info } from 'lucide-react'
@@ -40,15 +40,24 @@ export default function SecurityOverviewPage() {
   const [cveListLoading, setCveListLoading] = useState(false)
   const [cveSearch, setCveSearch] = useState('')
   const [cveSeverityFilter, setCveSeverityFilter] = useState<'all' | 'critical' | 'high' | 'medium' | 'low'>('all')
+  const [cveNextCursor, setCveNextCursor] = useState<string | null>(null)
+  const [cveLoadingMore, setCveLoadingMore] = useState(false)
+  // Bumped on every filter change; responses of older requests are discarded
+  const cveRequestRef = useRef(0)
+  const overviewBusyRef = useRef(false)
 
   const loadData = async () => {
+    if (overviewBusyRef.current) return
+    overviewBusyRef.current = true
     try {
       const res = await fetch('/api/security/overview', { cache: 'no-store' })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data = await res.json()
       setItems(data.items || [])
     } catch (error) {
       console.error('Failed to fetch security overview', error)
     } finally {
+      overviewBusyRef.current = false
       setLoading(false)
     }
   }
@@ -93,32 +102,56 @@ export default function SecurityOverviewPage() {
     }
   }
 
-  const loadCveList = async () => {
-    setCveListLoading(true)
-    try {
-      const res = await fetch('/api/security/cve/list', { cache: 'no-store' })
-      const data = await res.json()
-      setCveList(data.items || [])
-    } catch (error) {
-      console.error('Failed to fetch CVE list', error)
-      setCveList([])
-    } finally {
-      setCveListLoading(false)
-    }
+  const fetchCvePage = async (cursor?: string) => {
+    const params = new URLSearchParams()
+    const term = cveSearch.trim().slice(0, 100)
+    if (term) params.set('q', term)
+    if (cveSeverityFilter !== 'all') params.set('severity', cveSeverityFilter)
+    if (cursor) params.set('cursor', cursor)
+    const res = await fetch(`/api/security/cve/list?${params}`, { cache: 'no-store' })
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    return res.json()
   }
 
-  const filteredCves = useMemo(() => {
-    const term = cveSearch.trim().toLowerCase()
-    return cveList.filter((item) => {
-      const matchesTerm = term
-        ? item.id?.toLowerCase().includes(term) ||
-          item.description?.toLowerCase().includes(term)
-        : true
-      const severity = (item.severity || '').toLowerCase()
-      const matchesSeverity = cveSeverityFilter === 'all' || severity === cveSeverityFilter
-      return matchesTerm && matchesSeverity
-    })
-  }, [cveList, cveSearch, cveSeverityFilter])
+  useEffect(() => {
+    if (!cveDialogOpen) return
+    const request = ++cveRequestRef.current
+    setCveListLoading(true)
+    setCveNextCursor(null)
+    const timer = setTimeout(async () => {
+      try {
+        const data = await fetchCvePage()
+        if (request !== cveRequestRef.current) return
+        setCveList(data.items || [])
+        setCveNextCursor(data.nextCursor ?? null)
+      } catch (error) {
+        console.error('Failed to fetch CVE list', error)
+        if (request !== cveRequestRef.current) return
+        setCveList([])
+      }
+      setCveListLoading(false)
+    }, 300)
+    return () => {
+      clearTimeout(timer)
+      cveRequestRef.current++
+    }
+  }, [cveDialogOpen, cveSearch, cveSeverityFilter])
+
+  const loadMoreCves = async () => {
+    if (!cveNextCursor || cveLoadingMore) return
+    const request = cveRequestRef.current
+    setCveLoadingMore(true)
+    try {
+      const data = await fetchCvePage(cveNextCursor)
+      if (request !== cveRequestRef.current) return
+      setCveList((prev) => [...prev, ...(data.items || [])])
+      setCveNextCursor(data.nextCursor ?? null)
+    } catch (error) {
+      console.error('Failed to fetch more CVEs', error)
+    } finally {
+      setCveLoadingMore(false)
+    }
+  }
 
   useEffect(() => {
     // Load both in parallel on mount
@@ -142,6 +175,7 @@ export default function SecurityOverviewPage() {
         stopPolling()
       } else {
         loadData()
+        stopPolling()
         startPolling()
       }
     }
@@ -238,7 +272,7 @@ export default function SecurityOverviewPage() {
                 <span>{syncing ? t('cveSync.buttonLoading') : t('cveSync.button')}</span>
               </button>
               <button
-                onClick={() => { setCveDialogOpen(true); loadCveList() }}
+                onClick={() => { setCveList([]); setCveListLoading(true); setCveDialogOpen(true) }}
                 className="inline-flex items-center justify-center gap-2 px-4 py-2 h-9 rounded-lg border border-slate-700 bg-[#0d141d] text-slate-200 hover:border-cyan-500/60 hover:bg-slate-800/50 transition-colors text-sm font-medium"
               >
                 <ShieldAlert className="h-4 w-4" />
@@ -421,81 +455,88 @@ export default function SecurityOverviewPage() {
               </button>
             </div>
             <div className="p-4 overflow-auto max-h-[calc(80vh-4rem)]">
-              {cveListLoading ? (
-                <div className="text-sm text-slate-300">{t('cveDialog.loading')}</div>
-              ) : cveList.length === 0 ? (
-                <div className="text-sm text-slate-300">{t('cveDialog.empty')}</div>
-              ) : (
-                <div className="space-y-3">
-                  <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
-                    <div className="flex items-center gap-2 w-full md:w-auto">
-                      <input
-                        value={cveSearch}
-                        onChange={(e) => setCveSearch(e.target.value)}
-                        placeholder={t('cveDialog.searchPlaceholder')}
-                        className="w-full md:w-72 rounded-lg border border-slate-700 bg-slate-900/70 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
-                      />
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <label className="text-xs text-slate-400">{t('cveDialog.filterSeverity')}</label>
-                      <select
-                        value={cveSeverityFilter}
-                        onChange={(e) => setCveSeverityFilter(e.target.value as any)}
-                        className="rounded-lg border border-slate-700 bg-slate-900/70 px-3 py-2 text-sm text-slate-100 focus:border-cyan-500 focus:outline-none"
-                      >
-                        <option value="all">{t('cveDialog.filterAll')}</option>
-                        <option value="critical">{t('severity.critical')}</option>
-                        <option value="high">{t('severity.high')}</option>
-                        <option value="medium">{t('severity.medium')}</option>
-                        <option value="low">{t('severity.low')}</option>
-                      </select>
-                    </div>
+              <div className="space-y-3">
+                <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
+                  <div className="flex items-center gap-2 w-full md:w-auto">
+                    <input
+                      value={cveSearch}
+                      onChange={(e) => setCveSearch(e.target.value)}
+                      placeholder={t('cveDialog.searchPlaceholder')}
+                      className="w-full md:w-72 rounded-lg border border-slate-700 bg-slate-900/70 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
+                    />
                   </div>
-                  {filteredCves.length === 0 ? (
-                    <div className="text-sm text-slate-400">{t('cveDialog.noResults')}</div>
-                  ) : (
-                    filteredCves.map((item) => (
-                    <div key={item.id} className="rounded-lg border border-slate-800 bg-[#0C121A]/70 p-3">
-                      <div className="flex items-center justify-between gap-3">
-                        <a
-                          href={getCveLink(item.id)}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-sm font-semibold text-cyan-200 hover:text-cyan-50"
-                        >
-                          {item.id}
-                        </a>
-                        <span className={`text-[11px] uppercase tracking-[0.2em] px-2 py-1 rounded-full border ${
-                          item.severity?.toLowerCase() === 'critical' ? 'border-rose-500/60 text-rose-200 bg-rose-500/10' :
-                          item.severity?.toLowerCase() === 'high' ? 'border-amber-500/60 text-amber-200 bg-amber-500/10' :
-                          item.severity?.toLowerCase() === 'medium' ? 'border-yellow-500/60 text-yellow-200 bg-yellow-500/10' :
-                          'border-slate-700 text-slate-200 bg-slate-800/60'
-                        }`}>
-                          {item.severity || 'unknown'}
+                  <div className="flex items-center gap-2">
+                    <label className="text-xs text-slate-400">{t('cveDialog.filterSeverity')}</label>
+                    <select
+                      value={cveSeverityFilter}
+                      onChange={(e) => setCveSeverityFilter(e.target.value as any)}
+                      className="rounded-lg border border-slate-700 bg-slate-900/70 px-3 py-2 text-sm text-slate-100 focus:border-cyan-500 focus:outline-none"
+                    >
+                      <option value="all">{t('cveDialog.filterAll')}</option>
+                      <option value="critical">{t('severity.critical')}</option>
+                      <option value="high">{t('severity.high')}</option>
+                      <option value="medium">{t('severity.medium')}</option>
+                      <option value="low">{t('severity.low')}</option>
+                    </select>
+                  </div>
+                </div>
+                {cveListLoading && cveList.length === 0 ? (
+                  <div className="text-sm text-slate-300">{t('cveDialog.loading')}</div>
+                ) : cveList.length === 0 ? (
+                  <div className="text-sm text-slate-400">
+                    {cveSearch.trim() || cveSeverityFilter !== 'all' ? t('cveDialog.noResults') : t('cveDialog.empty')}
+                  </div>
+                ) : (
+                  cveList.map((item) => (
+                  <div key={item.id} className="rounded-lg border border-slate-800 bg-[#0C121A]/70 p-3">
+                    <div className="flex items-center justify-between gap-3">
+                      <a
+                        href={getCveLink(item.id)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-sm font-semibold text-cyan-200 hover:text-cyan-50"
+                      >
+                        {item.id}
+                      </a>
+                      <span className={`text-[11px] uppercase tracking-[0.2em] px-2 py-1 rounded-full border ${
+                        item.severity?.toLowerCase() === 'critical' ? 'border-rose-500/60 text-rose-200 bg-rose-500/10' :
+                        item.severity?.toLowerCase() === 'high' ? 'border-amber-500/60 text-amber-200 bg-amber-500/10' :
+                        item.severity?.toLowerCase() === 'medium' ? 'border-yellow-500/60 text-yellow-200 bg-yellow-500/10' :
+                        'border-slate-700 text-slate-200 bg-slate-800/60'
+                      }`}>
+                        {item.severity || 'unknown'}
+                      </span>
+                    </div>
+                    <div className="text-xs text-slate-300 flex flex-wrap items-center gap-2 mt-1">
+                      {item.score != null && (
+                        <span className="px-2 py-0.5 rounded border border-slate-700 text-[11px] text-slate-100">
+                          CVSS {Number(item.score).toFixed(1)}
                         </span>
-                      </div>
-                      <div className="text-xs text-slate-300 flex flex-wrap items-center gap-2 mt-1">
-                        {item.score != null && (
-                          <span className="px-2 py-0.5 rounded border border-slate-700 text-[11px] text-slate-100">
-                            CVSS {Number(item.score).toFixed(1)}
-                          </span>
-                        )}
-                        {item.publishedAt && (
-                          <span className="text-slate-400">
-                            {new Date(item.publishedAt).toLocaleString()}
-                          </span>
-                        )}
-                      </div>
-                      {item.description && (
-                        <p className="text-xs text-slate-400 mt-2 leading-relaxed line-clamp-3">
-                          {item.description}
-                        </p>
+                      )}
+                      {item.publishedAt && (
+                        <span className="text-slate-400">
+                          {new Date(item.publishedAt).toLocaleString()}
+                        </span>
                       )}
                     </div>
-                    ))
-                  )}
-                </div>
-              )}
+                    {item.description && (
+                      <p className="text-xs text-slate-400 mt-2 leading-relaxed line-clamp-3">
+                        {item.description}
+                      </p>
+                    )}
+                  </div>
+                  ))
+                )}
+                {cveNextCursor && (
+                  <button
+                    onClick={loadMoreCves}
+                    disabled={cveLoadingMore}
+                    className="w-full rounded-lg border border-slate-700 bg-[#0d141d] px-4 py-2 text-sm font-medium text-slate-200 hover:border-cyan-500/60 hover:bg-slate-800/50 transition-colors disabled:opacity-60"
+                  >
+                    {locale === 'de' ? 'Mehr laden' : 'Load more'}
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>
