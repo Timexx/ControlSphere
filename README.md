@@ -1,317 +1,186 @@
+<div align="center">
+
+<img src="server/public/android-chrome-192x192.png" width="72" alt="">
+
 # ControlSphere
 
-[![Beta](https://img.shields.io/badge/status-beta-orange)](https://github.com/timexx/controlsphere)
-[![License](https://img.shields.io/badge/license-Apache%202.0-blue)](http://www.apache.org/licenses/LICENSE-2.0)
-[![GitHub stars](https://img.shields.io/github/stars/timexx/controlsphere?style=social)](https://github.com/timexx/controlsphere/stargazers)
-[![Last commit](https://img.shields.io/github/last-commit/timexx/controlsphere)](https://github.com/timexx/controlsphere/commits/main)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/timexx/controlsphere/pulls)
+**See what your servers need. Fix it from the browser.**
 
-**Your entire infrastructure. One dashboard. Zero complexity.**
+Open source, self-hosted overview for Linux and Windows machines: missing updates, known vulnerabilities,<br>
+a real terminal and commands for many machines at once. In one place, on your own hardware.
 
-Monitor, control, and secure all your **Linux and Windows servers** from a single open-source web interface. Live metrics, browser terminal, CVE scanning, fleet management — no SaaS, no vendor lock-in, runs entirely on your own hardware.
+[![CI](https://github.com/Timexx/ControlSphere/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Timexx/ControlSphere/actions/workflows/ci.yml)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 
-> ⭐ If ControlSphere saves you money, a star helps more people find it.
+[Quick start](#quick-start) · [What you get](#what-you-get) · [Security](#an-agent-with-root-rights-can-i-trust-that) · [Linux and Windows](#what-works-where)
 
----
+</div>
 
-## What it looks like
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/overview-dark.png">
+  <img src="docs/img/overview.png" alt="Overview: two machines need updates, eight are running quietly, one is offline. Below, the load of 13 machines over the last 24 hours.">
+</picture>
+</p>
 
-### Live System Monitoring
-![Live Telemetry Dashboard](docs/img/Live_Telemetry.png)
-*Real-time CPU, RAM, disk usage, and uptime across all connected systems*
+Most dashboards show you graphs and leave the thinking to you. ControlSphere starts with a sentence: *Two machines need updates.* Below it is what to do next, most important first, and the button that does it.
 
-### System Details & Remote Terminal
-![System Details](docs/img/System_Details.png)
-*Full system info, live metrics, interactive terminal, and one-click actions — in one view*
+## Who it is for
 
-### Security & CVE Overview
-![Security Dashboard](docs/img/Security_Details.png)
-*CVE matches, security events, package health, and audit logs across your entire fleet*
+- **Homelab and self-hosting.** A Proxmox host, a file server, a few VMs and a Raspberry Pi, and you no longer want to log in to each of them to see what is outdated.
+- **The one person who runs IT** in a small company, a school or a club. You need to know which machine is vulnerable, patch it, and be able to show later who did what.
+- **Small teams with a handful of servers** who share access without sharing SSH keys and root passwords.
 
-### Secure Login
-![Login Screen](docs/img/Login.png)
-*JWT-based authentication with a clean, modern interface*
+## Quick start
 
----
-
-## Why ControlSphere
-
-| | ControlSphere | Typical SaaS tools |
-|---|---|---|
-| Cost | ✅ Free, self-hosted | ❌ $50–$500 / month |
-| Data ownership | ✅ 100% yours | ❌ Vendor's servers |
-| CVE scanning | ✅ Built-in, offline | ⚠️ Add-on or missing |
-| Agent footprint | ✅ Single Go binary | ❌ Heavy daemons |
-| **Setup time** | ✅ **~2 minutes** | ❌ Hours of config |
-| Open source | ✅ Apache 2.0 | ❌ Rarely |
-
----
-
-## Get started in 2 minutes
-
-### 🐳 Option A — Docker (recommended for testing & production)
-
-Truly zero-config. No `.env` file, no passwords, no prerequisites.
-
-> **[→ docker-compose.yml](docker-compose.yml)** — open, copy, deploy. That's it.
+You need Docker. Passwords and keys are generated on the first start.
 
 ```bash
+curl -O https://raw.githubusercontent.com/Timexx/ControlSphere/main/docker-compose.yml
 docker compose up -d
 ```
 
-Open **http://localhost:3000** — done.
+1. Open `http://<your-server>:3000`, create your account and enter the address under which other machines reach the server.
+2. Open the menu at the top right, choose **Add machine** and run the command it shows on the machine. It appears by itself.
 
-All secrets (`POSTGRES_PASSWORD`, `JWT_SECRET`, `SESSION_TOKEN_SECRET`) are generated automatically on first startup and persisted in a Docker volume. PostgreSQL is included and runs internally — never exposed to the network. The server image is pulled directly from GitHub Container Registry — no clone or build required.
+<p align="center"><img src="docs/img/add-machine.png" width="560" alt="Dialog Add machine: choose Linux or Windows, copy one command, wait for the machine."></p>
 
-> **TrueNAS / Portainer / Unraid**: Just paste the `docker-compose.yml` content into your custom app YAML editor and deploy. The image is pulled automatically from `ghcr.io/timexx/controlsphere:latest`. Nothing else needed.
+To update: `docker compose pull && docker compose up -d`. For Portainer, TrueNAS or Unraid, paste the [docker-compose.yml](docker-compose.yml). For a Synology or QNAP with a slow connection there is a [NAS guide](docs/deployment/NAS-DOCKER-GUIDE.md).
 
-> **Synology / QNAP / NAS with slow connections**: If `docker compose up` fails with a registry timeout, see the [NAS Deployment Guide](docs/deployment/NAS-DOCKER-GUIDE.md) for a pre-optimised local-build setup.
-
-**Useful Docker commands:**
-```bash
-docker compose logs -f server       # follow server logs
-docker compose logs -f postgres     # follow database logs
-docker compose down                 # stop
-docker compose down -v              # stop + delete all data (resets secrets)
-docker compose up -d --build        # rebuild after a code change
-```
-
-**Want to override secrets?** Set any of these as environment variables in a `.env` file or in your container platform:
-- `POSTGRES_PASSWORD` — database password
-- `JWT_SECRET` — JWT signing key
-- `SESSION_TOKEN_SECRET` — session HMAC key
-- `PORT` — host port (default: 3000)
-
----
-
-### ⚙️ Capacity & resource configuration
-
-Pick the profile that matches your fleet size and run `docker compose` with the matching file — everything is pre-configured, nothing to edit.
-
-| Profile | Agents | Server CPU | Server RAM | Postgres RAM | Disk | Metrics growth/day | Config file |
-|---------|-------:|:----------:|:----------:|:------------:|:----:|:-----------------:|:-----------:|
-| **Micro** | 1 – 10 | 0.5 vCPU | 512 MB | 256 MB | 20 GB | ~6 MB | [→ Deploy](deploy/docker-compose.micro.yml) |
-| **Small** | 10 – 50 | 1 vCPU | 1 GB | 512 MB | 50 GB | ~56 MB | [→ Deploy](deploy/docker-compose.small.yml) |
-| **Medium** | 50 – 200 | 2 vCPU | 2 GB | 1 GB | 200 GB | ~225 MB | [→ Deploy](deploy/docker-compose.medium.yml) |
-| **Large** | 200 – 500 | 4 vCPU | 4 GB | 2 GB | 500 GB | ~560 MB | [→ Deploy](deploy/docker-compose.large.yml) |
-
-Each file is a full, standalone `docker-compose.yml` replacement — resource limits, DB pool size, and heartbeat intervals are all pre-tuned for the profile. Just download and deploy:
+<details>
+<summary><b>Install without Docker</b> (Debian, Ubuntu, RHEL family)</summary>
 
 ```bash
-# Example: Small profile
-docker compose -f deploy/docker-compose.small.yml up -d
-```
-
-> **Note on disk:** The `Metric` table has no automatic pruning. Disk consumption grows indefinitely — plan for at least 6 months of the listed daily rate, or add a cron job:
-> ```sql
-> DELETE FROM "Metric" WHERE "createdAt" < NOW() - INTERVAL '90 days';
-> ```
-
----
-
-### 🖥️ Option B — Native install (Linux: Debian/Ubuntu, RHEL, Alpine · Server only)
-
-One script — fully automated setup including systemd service.
-
-```bash
-git clone https://github.com/timexx/controlsphere.git
-cd controlsphere
+git clone https://github.com/Timexx/ControlSphere.git
+cd ControlSphere
 sudo ./setup-server.sh
 ```
 
-The script automatically:
-- ✅ Installs Node.js 20 LTS and PostgreSQL (if missing)
-- ✅ Creates database user, database, and secure credentials
-- ✅ Generates `JWT_SECRET` and `SESSION_TOKEN_SECRET`
-- ✅ Installs dependencies and runs database migrations
-- ✅ Builds the production server
-- ✅ **Creates and starts a systemd service** — server runs immediately and starts on boot
-- ✅ Sets up a second service for updates from the web UI, and a sudo rule that lets the owner of the directory start, stop and restart ControlSphere (nothing else)
+The script installs Node.js, PostgreSQL and Go if they are missing, creates the database and sets up a systemd service. It also adds a sudo rule that lets the owner of the directory start, stop and restart ControlSphere, and nothing else.
 
-After setup completes, the server is **already running** at `http://your-server-ip:3000`.
+**Update:** open *System → Update* in the web interface, or run `./update-system.sh` as the owner of the directory.
 
-> **Important:** You must clone the full repository first. Running `setup-server.sh` alone will fail because it needs the `server/` directory and all source files.
+- The new version is built next to the running one, so the server is only down for the restart. If it does not start, the previous one is put back.
+- Your own commits and changed files are never discarded. If they are in the way, the update stops and changes nothing.
 
-**Manage the service:**
-```bash
-sudo systemctl status controlsphere    # check status
-sudo systemctl restart controlsphere   # restart
-sudo systemctl stop controlsphere      # stop
-sudo journalctl -u controlsphere -f    # view logs
-```
+Installations from before December 2026 need this once:
 
-**Update:** open *System → Update* in the web UI, or run `./update-system.sh` as the owner of the directory. Both follow the checked out branch:
-- The new version is built next to the running one. The server only goes down for the restart; if the new version does not start, the previous one is put back.
-- Commits and changed files that are not on GitHub are never discarded. If they are in the way, the update stops and changes nothing.
-
-Installations from before December 2026 need this once, the web UI shows the command too:
 ```bash
 sudo bash scripts/install-service.sh --update-only
 ```
 
----
+**Service and logs:** `systemctl status controlsphere`, `journalctl -u controlsphere -f`
 
-### 🤖 Adding systems (agents)
+</details>
 
-Once the server is running, open the dashboard and click **"+ Agent"** in the top bar. You'll see a ready-to-run install command — copy it and paste it into any Linux or Windows system you want to monitor:
+## What you get
 
-**Linux:**
-```bash
-curl -sSL https://your-server/install-agent.sh | sudo bash
-```
+### Updates that tell you what they fix
 
-**Windows (PowerShell as Administrator):**
-```powershell
-iwr https://your-server/install-agent.ps1 | iex
-```
+Installed packages are compared with the [OSV](https://osv.dev) database, using the version numbers of your distribution. You see which update closes the most critical vulnerabilities, and which ones have no fix yet.
 
-The agent installs itself as a system service and the system appears in your dashboard automatically. Nothing else to configure.
+![Security: 9 critical vulnerabilities on 2 machines, sorted by the package whose update helps most. Beside it, which checks ran on which machine.](docs/img/security.png)
 
-**What the agent installer does:**
-- Downloads the compiled binary for your architecture (amd64 / arm64)
-- Writes config file (`/etc/maintainer-agent/config.json` on Linux, `C:\ProgramData\maintainer-agent\config.json` on Windows)
-- Registers and starts the system service (systemd on Linux, Windows Service on Windows)
-- Connects to your server — and reconnects automatically after every reboot
+The table on the right shows what was really checked. If a check could not run on a machine, it says so instead of showing green.
 
----
+### Install them and watch
 
-## Features
+One click installs the updates, for one machine or for many. The output runs live in the terminal at the bottom, and you can carry on in the same window.
 
-**Monitoring & Visibility**
-- Real-time CPU, RAM, disk, and uptime metrics across all systems
-- Live status indicators (online / offline / error)
-- Historical metric charts
-- **Multi-platform support: Linux and Windows**
+![A machine with 24 updates. The terminal at the bottom shows the installation, finished successfully.](docs/img/update.png)
 
-**Fleet Management**
-- Bulk operations: update all systems, run commands on multiple servers at once
-- One-click quick actions: system update, reboot, custom commands
-- Full command history per system
+### A terminal in the browser
 
-**Remote Access**
-- Web-based interactive terminal with PTY support (SSH-like, directly in the browser)
-- Copy & paste, dynamic resizing, coloured output
-- Encrypted connection with fingerprint verification and full audit logging
-- **Works on both Linux (bash/zsh) and Windows (PowerShell/cmd)**
+A real shell with tabs, on Linux and Windows. Dock it at the bottom or on the right, or use the full screen. No inbound SSH port is needed, because the agent opens the connection.
 
-**Security & Compliance**
-- Automatic CVE database download — all packages matched against known vulnerabilities
-- **Windows package scanning: Chocolatey, winget, and NuGet ecosystem**
-- **Linux package scanning: apt, yum, dnf, apk, pacman, and more**
-- CSV export for audit reports and compliance documentation
-- Port scanning — monitors all open ports across your fleet
-- Package security scanner — highlights outdated packages that need updates
-- Security event dashboard with OS-specific monitoring (auth.log on Linux, Event Log on Windows)
+![Terminal of a machine in dark mode with the output of df and systemctl.](docs/img/terminal.png)
 
-**System & Access**
-- JWT-based authentication
-- Auto-discovery — agents register themselves on first connect
-- Zero-config agent — single static binary, no external dependencies
-- **One-click server updates** — check and apply new versions directly from the web UI, no SSH required
-- German and English UI
+### And the rest of the day
 
----
+- **One command, many machines.** All at once, or one after another. With the result of each machine.
+- **Changes you did not make.** Reports modified system files, weak SSH settings and series of failed logins.
+- **Mail when it matters.** Immediately for critical things, everything else in one report, by day and time you choose.
+- **Three roles.** Administrators, users and viewers. Users and viewers only see the machines assigned to them.
+- **Audit log.** Who logged in, opened a terminal, ran a command or installed updates. Searchable, with CSV export.
+- **History up to a year** for CPU, memory and disk, without a database that grows out of hand.
+- **Notes and links per machine**, light and dark mode, English and German.
 
-## Security model
+<p align="center"><img src="docs/img/phone.png" width="560" alt="Overview and a machine on a phone."></p>
 
-- Every agent has a unique secret key — no shared credentials
-- Agents connect **outbound only** — no inbound firewall rules needed
-- All WebSocket connections are authenticated via JWT
-- PTY sessions are encrypted and fingerprinted; every command is audit-logged
-- Root access on agents is used only for system management operations
+## An agent with root rights, can I trust that?
 
----
+A fair question for anything that can run commands on your servers. This is how it works:
 
-## Troubleshooting
+- **Outbound only.** The agent connects to your server. No port is opened on your machines.
+- **Every machine has its own key.** Commands and terminal input are signed with it (HMAC-SHA256) and accepted only once.
+- **Your password again before anything risky.** Opening a terminal, installing updates or running a destructive command needs it, and the approval ends after five minutes.
+- **Checked downloads.** The agent only installs an update of itself if size and checksum match, and only when an administrator starts it.
+- **No telemetry.** The server contacts two places: `api.osv.dev` with the names and versions of installed packages, and `api.github.com` to see whether there is a new version. Your browser loads nothing from third parties.
 
-**Agent does not appear in the dashboard**
-```bash
-sudo journalctl -u maintainer-agent -f       # live logs
-sudo systemctl status maintainer-agent       # service status
+What you should do yourself:
 
-# Test connection manually
-/usr/local/bin/maintainer-agent -server ws://your-server:3000/ws/agent -key your-key
-```
+- **Use HTTPS**, with a reverse proxy such as Caddy, Nginx Proxy Manager or Traefik that also passes WebSockets on. Without it, the connection is not encrypted.
+- **Keep it in your network or behind a VPN.** Whoever is an administrator here controls all connected machines. New machines register themselves, so the port should not be open to the internet.
 
-**Server does not start**
-```bash
-./setup-server.sh        # re-running the script fixes most issues
-lsof -i :3000            # check if port is in use
-cd server && npm run dev # shows detailed startup errors
-```
+Found a security problem? Please report it [privately](https://github.com/Timexx/ControlSphere/security/advisories/new) instead of in an issue.
 
----
+## What works where
+
+| | Linux | Windows |
+|---|:---:|:---:|
+| CPU, memory, disks, open ports | ✓ | ✓ |
+| Terminal and commands | ✓ | ✓ |
+| Installed packages and updates | apt, dnf, yum, apk, pacman | winget, Chocolatey |
+| Known vulnerabilities (CVE) | Debian, Raspberry Pi OS, Ubuntu, Alpine, Rocky, AlmaLinux | – |
+| Changed system files, failed logins | ✓ | ✓ |
+| SSH configuration | ✓ | – |
+
+The agent runs on `amd64` and `arm64`. Its installer for Linux needs systemd, so on Alpine you set up the service yourself.
+
+## What it needs
+
+The agent is a single file of about 7 MB and used 27 MB of memory on the author's server. The server process there needs about 180 MB for 13 machines, plus PostgreSQL.
+
+For larger installations there are ready-made Compose files with matching limits. The numbers are estimates, not benchmarks:
+
+| Machines | Server | PostgreSQL | File |
+|---|---|---|---|
+| up to 10 | 0.5 CPU, 512 MB | 256 MB | [micro](deploy/docker-compose.micro.yml) |
+| 10 to 50 | 1 CPU, 1 GB | 512 MB | [small](deploy/docker-compose.small.yml) |
+| 50 to 200 | 2 CPU, 2 GB | 1 GB | [medium](deploy/docker-compose.medium.yml) |
+| 200 to 500 | 4 CPU, 4 GB | 2 GB | [large](deploy/docker-compose.large.yml) |
+
+## When something else fits better
+
+- You want alert rules on any metric, or deep performance analysis: Prometheus with Grafana, or Netdata.
+- You want to describe the desired state of your servers as code: Ansible.
+- You want to know whether your websites are up: Uptime Kuma.
+- You run Kubernetes: ControlSphere looks at machines, not at clusters.
+
+They all get along with ControlSphere on the same machines.
+
+## Status and roadmap
+
+ControlSphere is a young project by one person and is used every day in the author's own network. Bug reports and ideas are welcome as [issues](https://github.com/Timexx/ControlSphere/issues), pull requests too.
+
+Planned: notifications by webhook, a file manager, a library for your own scripts.
 
 ## Development
 
-**Server**
+```
+Browser  ──WebSocket──  Server (Next.js, Node.js)  ──WebSocket──  Agent (Go), one per machine
+                                  │
+                              PostgreSQL
+```
+
 ```bash
-cd server
-npm run dev            # start dev server with hot reload
-npm run prisma:studio  # open database GUI
-npm run lint           # lint
-npm run test           # run tests
+cd server && npm ci && npm run dev      # needs PostgreSQL, see server/.env.example
+npx tsc --noEmit && npx vitest run      # type check and tests
+cd ../agent && go test ./...
 ```
 
-**Agent**
-```bash
-cd agent
-go run main.go -server ws://localhost:3000/ws/agent -key test-key
-go build               # build binary
-```
-
-**Cross-compile agent**
-```bash
-GOOS=linux GOARCH=amd64 go build -o maintainer-agent-linux-amd64
-GOOS=linux GOARCH=arm64 go build -o maintainer-agent-linux-arm64
-```
-
----
-
-## Architecture
-
-```
-Browser  ──WebSocket──►  Next.js Server (Node.js)  ◄──WebSocket──  Go Agent (per system)
-                               │
-                         PostgreSQL (Prisma)
-```
-
-- **Server**: Next.js 14 App Router · Tailwind CSS · PostgreSQL via Prisma · Socket.io · WebSocket
-- **Agent**: Single Go binary · gopsutil (metrics) · creack/pty (terminal) · gorilla/websocket
-
----
-
-## Roadmap
-
-- [x] Real-time monitoring dashboard *(Feb 2026)*
-- [x] Remote terminal — PTY, encrypted, audit-logged *(Feb 2026)*
-- [x] CVE scanning with CSV export *(Feb 2026)*
-- [x] Linux & Windows package scanning *(Feb 2026)*
-- [x] Port monitoring across fleet *(Feb 2026)*
-- [x] Historical metric charts *(Feb 2026)*
-- [x] Bulk operations — update / run commands on multiple servers at once *(Feb 2026)*
-- [x] Multi-user support with roles *(Feb 2026)*
-- [x] Audit logging *(Feb 2026)*
-- [x] One-click server updates from the web UI *(Mar 2026)*
-- [ ] Alert system — email / Slack / webhook on threshold events
-- [ ] File manager
-- [ ] Custom scripts library
-
----
+The same checks run on GitHub for every push.
 
 ## License
 
-ControlSphere is licensed under the **Apache License, Version 2.0** (SPDX: `Apache-2.0`).
-
-**Copyright © 2025 Tim Klement**
-
-```
-http://www.apache.org/licenses/LICENSE-2.0
-```
-
-Distributed on an **"AS IS"** basis, without warranties or conditions of any kind.  
-By contributing to this repository, you agree your contributions are licensed under the same Apache-2.0 licence.
-
----
-
-*Built and maintained by **Tim Klement** · Contributions welcome · [Apache 2.0](http://www.apache.org/licenses/LICENSE-2.0)*
+[Apache License 2.0](LICENSE), © 2025 Tim Klement. The data in the screenshots is invented.
