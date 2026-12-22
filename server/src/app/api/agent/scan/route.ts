@@ -1,7 +1,7 @@
-import crypto from 'crypto'
 import { NextRequest, NextResponse } from 'next/server'
 import { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/prisma'
+import { authenticateAgent } from '@/lib/agent-auth'
 import { realtimeEvents } from '@/lib/realtime-events'
 import { refreshSecurityCacheForMachine } from '@/lib/state-cache'
 import { scanPackages } from '@/services/vulnerability-scanner'
@@ -11,36 +11,6 @@ import { classifyIntegritySeverity } from '@/lib/integrity-severity'
 import { shouldIgnoreIntegrityEvent } from '@/lib/integrity-filters'
 
 const INTEGRITY_COOLDOWN_MS = 15 * 60 * 1000 // 15 minutes
-
-function hashSecretKey(secret: string) {
-  return crypto.createHash('sha256').update(secret).digest('hex')
-}
-
-async function verifyAgent(machineId: string, providedSecret: string | undefined) {
-  if (!providedSecret) {
-    return { ok: false, status: 401, message: 'Missing agent secret' as const }
-  }
-
-  const machine = await prisma.machine.findUnique({
-    where: { id: machineId },
-    select: { id: true, secretKey: true, secretKeyHash: true }
-  })
-
-  if (!machine) {
-    return { ok: false, status: 404, message: 'Machine not found' as const }
-  }
-
-  const hashed = hashSecretKey(providedSecret)
-  const valid =
-    (machine.secretKeyHash && machine.secretKeyHash === hashed) ||
-    (machine.secretKey && machine.secretKey === providedSecret)
-
-  if (!valid) {
-    return { ok: false, status: 401, message: 'Invalid agent secret' as const }
-  }
-
-  return { ok: true, machine }
-}
 
 export async function POST(request: NextRequest) {
   try {
@@ -61,18 +31,8 @@ export async function POST(request: NextRequest) {
       .filter((p: any) => typeof p === 'string')
       .map((p: string) => p.trim())
       .filter(Boolean)
-    const providedSecret =
-      request.headers.get('x-agent-secret') ||
-      (typeof body.secretKey === 'string' ? body.secretKey : undefined)
-
-    if (!machineId) {
-      return NextResponse.json({ error: 'machineId required' }, { status: 400 })
-    }
-
-    const auth = await verifyAgent(machineId, providedSecret)
-    if (!auth.ok) {
-      return NextResponse.json({ error: auth.message }, { status: auth.status })
-    }
+    const auth = await authenticateAgent(request, body)
+    if (!auth.ok) return auth.response
 
     const summaryObj = body.summary && typeof body.summary === 'object'
       ? body.summary

@@ -1,55 +1,15 @@
-import crypto from 'crypto'
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
+import { authenticateAgent } from '@/lib/agent-auth'
 import { realtimeEvents } from '@/lib/realtime-events'
-
-function hashSecretKey(secret: string) {
-  return crypto.createHash('sha256').update(secret).digest('hex')
-}
-
-async function verifyAgent(machineId: string, providedSecret: string | undefined) {
-  if (!providedSecret) {
-    return { ok: false, status: 401, message: 'Missing agent secret' as const }
-  }
-
-  const machine = await prisma.machine.findUnique({
-    where: { id: machineId },
-    select: { id: true, secretKey: true, secretKeyHash: true }
-  })
-
-  if (!machine) {
-    return { ok: false, status: 404, message: 'Machine not found' as const }
-  }
-
-  const hashed = hashSecretKey(providedSecret)
-  const valid =
-    (machine.secretKeyHash && machine.secretKeyHash === hashed) ||
-    (machine.secretKey && machine.secretKey === providedSecret)
-
-  if (!valid) {
-    return { ok: false, status: 401, message: 'Invalid agent secret' as const }
-  }
-
-  return { ok: true, machine }
-}
 
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json()
     const machineId = body.machineId as string
     const events = Array.isArray(body.events) ? body.events : []
-    const providedSecret =
-      request.headers.get('x-agent-secret') ||
-      (typeof body.secretKey === 'string' ? body.secretKey : undefined)
-
-    if (!machineId) {
-      return NextResponse.json({ error: 'machineId required' }, { status: 400 })
-    }
-
-    const auth = await verifyAgent(machineId, providedSecret)
-    if (!auth.ok) {
-      return NextResponse.json({ error: auth.message }, { status: auth.status })
-    }
+    const auth = await authenticateAgent(request, body)
+    if (!auth.ok) return auth.response
 
     if (events.length === 0) {
       return NextResponse.json({ inserted: 0 })
