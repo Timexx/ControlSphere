@@ -17,6 +17,8 @@ const PUBLIC_PATHS = new Set([
   '/install-agent.ps1',
   '/favicon.ico',
   '/favicon.svg',
+  '/favicon-16x16.png',
+  '/favicon-32x32.png',
   '/apple-touch-icon.png',
   '/site.webmanifest',
   '/android-chrome-192x192.png',
@@ -164,6 +166,6 @@ export const config = {
      * - favicon and other icon/manifest assets
      * - ws/ (WebSocket connections)
      */
-    '/((?!_next/static)(?!_next/image)(?!favicon\\.ico)(?!favicon\\.svg)(?!apple-touch-icon\\.png)(?!android-chrome-192x192\\.png)(?!android-chrome-512x512\\.png)(?!site\\.webmanifest)(?!ws/).*)',
+    '/((?!_next/static)(?!_next/image)(?!favicon\\.ico)(?!favicon\\.svg)(?!favicon-16x16\\.png)(?!favicon-32x32\\.png)(?!apple-touch-icon\\.png)(?!android-chrome-192x192\\.png)(?!android-chrome-512x512\\.png)(?!site\\.webmanifest)(?!ws/).*)',
   ],
 }

@@ -1,13 +1,14 @@
 'use client'
 
 import Link from 'next/link'
-import { Activity, History, Shield, SlidersHorizontal, TerminalSquare, type LucideIcon } from 'lucide-react'
+import { History, LayoutGrid, Shield, SlidersHorizontal, TerminalSquare, type LucideIcon } from 'lucide-react'
 import { useTranslations } from 'next-intl'
+import BrandMark from '@/components/ui/BrandMark'
 import { cn } from '@/lib/utils'
 import { activeSection, visiblePages, type Role, type Section } from './routes'
 
 const ICONS: Record<Section, LucideIcon> = {
-  overview: Activity,
+  overview: LayoutGrid,
   security: Shield,
   commands: TerminalSquare,
   audit: History,
@@ -35,6 +36,9 @@ export default function Rail({ role, pathname, hasCritical, updateAvailable, cla
         className,
       )}
     >
+      <Link href="/" aria-label={t('home')} className="mb-3 hidden flex-none rounded-[10px] min-[600px]:block">
+        <BrandMark className="h-10 w-10" />
+      </Link>
       {visiblePages(role).map(({ section, href }) => {
         const Icon = ICONS[section]
         const notice = section === 'security' && hasCritical

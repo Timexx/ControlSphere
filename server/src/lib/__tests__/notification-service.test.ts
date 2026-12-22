@@ -1,5 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
+/** The logo is the only image a mail may contain. */
+const images = (html: string) => html.split(/<img/i).slice(1).map((rest) => /^[^>]*?src="?([^"\s>]*)/.exec(rest)?.[1])
+
 const mocks = vi.hoisted(() => {
   const state = { config: {} as any, language: 'en' }
   const prisma = {
@@ -285,7 +288,7 @@ describe('language and escaping', () => {
     await emit('security_event', {
       machineId: 'm1', event: { type: '<i>', severity: 'high', message: '<img src=x>' },
     })
-    expect(mail().html).not.toContain('<img')
+    expect(images(mail().html)).toEqual(['cid:logo@controlsphere'])
     expect(mail().html).not.toContain('<i>')
     expect(mail().html).toContain('&lt;img src=x&gt;')
   })

@@ -7,6 +7,7 @@ import { prisma } from './prisma'
 import { SecretEncryptionService } from '../infrastructure/crypto/SecretEncryptionService'
 
 import nodemailer from 'nodemailer'
+import { LOGO_CID, logoAttachment } from './email/logo'
 
 export interface SmtpConfig {
   smtpHost: string
@@ -79,6 +80,7 @@ export async function sendEmail(config: SmtpConfig, opts: SendEmailOpts): Promis
       subject: opts.subject,
       text: opts.text,
       html: opts.html,
+      attachments: opts.html.includes(`cid:${LOGO_CID}`) ? [logoAttachment] : [],
     })
     status = 'sent'
   } catch (err) {

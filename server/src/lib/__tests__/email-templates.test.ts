@@ -11,6 +11,9 @@ import type { ImmediateDetail } from '../email/immediate'
 import type { ReportMachine, ReportSituation } from '../email/report'
 import { EMAIL_STRINGS } from '../email/strings'
 
+/** The logo is the only image a mail may contain. */
+const images = (html: string) => html.split(/<img/i).slice(1).map((rest) => /^[^>]*?src="?([^"\s>]*)/.exec(rest)?.[1])
+
 const URL = 'http://cs.local:3000'
 const NOW = new Date(2026, 11, 23, 7, 0)
 const EVENTS = Object.keys(NOTIFICATION_EVENTS) as NotificationEventKey[]
@@ -83,7 +86,7 @@ describe('escaping', () => {
 
   it.each(variants)('keeps hostile values of %s inert', (event, detail) => {
     const { html, subject } = immediate(event, detail)
-    expect(html).not.toContain('<img')
+    expect(images(html)).toEqual(['cid:logo@controlsphere'])
     expect(html).not.toContain('<a href="http://evil')
     expect(hrefs(html).every((href) => href.startsWith(`${URL}/`))).toBe(true)
     expect(subject).not.toMatch(/[\r\n]/)
@@ -96,7 +99,7 @@ describe('escaping', () => {
         findings: [{ type: 'drift', severity: 'high', message: HOSTILE, machineIds: [HOSTILE] }],
       }),
     })
-    expect(html).not.toContain('<img')
+    expect(images(html)).toEqual(['cid:logo@controlsphere'])
     expect(hrefs(html).every((href) => href.startsWith(`${URL}/`))).toBe(true)
   })
 

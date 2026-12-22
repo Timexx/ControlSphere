@@ -1,4 +1,5 @@
 const shell = {
+  home: 'ControlSphere, go to overview',
   nav: {
     label: 'Main navigation',
     overview: 'Overview',

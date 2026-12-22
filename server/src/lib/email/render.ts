@@ -1,8 +1,9 @@
 /**
- * The one mail template: tables and inline styles, system font, no images and
- * no external resources. Light is the base, dark only by media query.
+ * The one mail template: tables and inline styles, system font, no images but
+ * the attached logo, no external resources. Light is the base, dark only by media query.
  */
 
+import { LOGO_CID } from './logo'
 import { clip, type Bar, type Block, type Fact, type ListRow, type Mail, type RenderedMail, type Todo, type Tone } from './model'
 import { getEmailStrings } from './strings'
 
@@ -149,7 +150,7 @@ export function renderMail(mail: Mail, serverUrl: string | null | undefined): Re
 
   const html = `<!DOCTYPE html>
 <html lang="${mail.lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><meta name="supported-color-schemes" content="light dark"><title>${escapeHtml(subject)}</title><style>@media (prefers-color-scheme: dark){${DARK}}@media (max-width:620px){${NARROW}}</style></head>
-<body class="m-bg" style="margin:0;padding:0;background:#f1f2f4"><div class="m-bg" style="background:#f1f2f4;font-family:${FONT};-webkit-text-size-adjust:100%"><div style="display:none;max-height:0;overflow:hidden">${e(mail.preheader, 200)}</div><table ${TABLE}><tr><td align="center" class="m-pad" style="padding:28px 16px"><table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px"><tr><td class="m-in0" style="padding:0 34px 14px"><table ${TABLE}><tr><td class="m-ink" style="color:${INK};font-size:15px;font-weight:600">ControlSphere</td><td class="m-mut" align="right" style="color:${MUT};font-size:13.5px">${e(mail.when)}</td></tr></table></td></tr><tr><td class="m-card m-in" style="background:#ffffff;border-radius:20px;padding:32px 34px 34px"><h1 class="m-ink m-h" style="color:${INK};margin:0;font-size:31px;line-height:36px;font-weight:600;letter-spacing:-.7px;word-break:break-word">${e(first, 300)}${sub}</h1>${mail.blocks.map((b) => blockHtml(b, base)).join('')}</td></tr><tr><td class="m-mut m-in0" style="color:${MUT};padding:18px 34px 0;font-size:13px;line-height:19px">${e(mail.footer, 400)}${settings}</td></tr></table></td></tr></table></div></body></html>`
+<body class="m-bg" style="margin:0;padding:0;background:#f1f2f4"><div class="m-bg" style="background:#f1f2f4;font-family:${FONT};-webkit-text-size-adjust:100%"><div style="display:none;max-height:0;overflow:hidden">${e(mail.preheader, 200)}</div><table ${TABLE}><tr><td align="center" class="m-pad" style="padding:28px 16px"><table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px"><tr><td class="m-in0" style="padding:0 34px 14px"><table ${TABLE}><tr><td class="m-ink" style="color:${INK};font-size:15px;font-weight:600"><img src="cid:${LOGO_CID}" width="28" height="28" alt="" style="display:inline-block;vertical-align:middle;margin-right:10px;border:0">ControlSphere</td><td class="m-mut" align="right" style="color:${MUT};font-size:13.5px">${e(mail.when)}</td></tr></table></td></tr><tr><td class="m-card m-in" style="background:#ffffff;border-radius:20px;padding:32px 34px 34px"><h1 class="m-ink m-h" style="color:${INK};margin:0;font-size:31px;line-height:36px;font-weight:600;letter-spacing:-.7px;word-break:break-word">${e(first, 300)}${sub}</h1>${mail.blocks.map((b) => blockHtml(b, base)).join('')}</td></tr><tr><td class="m-mut m-in0" style="color:${MUT};padding:18px 34px 0;font-size:13px;line-height:19px">${e(mail.footer, 400)}${settings}</td></tr></table></td></tr></table></div></body></html>`
 
   const text = [
     [clip(first, 300), second && clip(second, 300)].filter(Boolean).join('\n'),

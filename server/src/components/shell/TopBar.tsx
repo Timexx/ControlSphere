@@ -1,8 +1,10 @@
 'use client'
 
 import { useEffect, useState } from 'react'
+import Link from 'next/link'
 import { Search, Unlock } from 'lucide-react'
 import { useTranslations } from 'next-intl'
+import BrandMark from '@/components/ui/BrandMark'
 import { useStepUp } from '@/components/StepUpProvider'
 import { formatClock } from './clock'
 import UserMenu from './UserMenu'
@@ -54,6 +56,9 @@ export default function TopBar({ onSearch, onAddMachine }: TopBarProps) {
 
   return (
     <header className="flex items-center gap-2.5">
+      <Link href="/" aria-label={t('home')} className="flex-none rounded-xl min-[600px]:hidden">
+        <BrandMark className="h-11 w-11" />
+      </Link>
       <button
         type="button"
         onClick={onSearch}
