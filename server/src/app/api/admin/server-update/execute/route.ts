@@ -2,21 +2,30 @@ import { NextRequest, NextResponse } from 'next/server'
 import { spawn } from 'child_process'
 import fs from 'fs'
 import path from 'path'
-import { confirmPassword } from '@/lib/confirm-password'
+import { getSession } from '@/lib/auth'
 import { guardRole } from '@/lib/route-guards'
 import { createAuditEntry } from '@/lib/audit'
+import { hasStepUp, STEP_UP_REQUIRED } from '@/lib/session-state'
 import { updateChecker } from '@/lib/update-checker'
 
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json().catch(() => null)
+    const body: { discardLocal?: unknown } | null = await request.json().catch(() => null)
 
-    // Role first, so that non-admins cannot use this to test passwords
     const guard = await guardRole('admin')
     if (!guard.ok) return guard.response
-    const confirmed = await confirmPassword(request, body?.password)
-    if (!confirmed.ok) return confirmed.response
-    const { user } = confirmed
+    const { user } = guard
+    if (!hasStepUp(user.id, (await getSession())?.sid)) {
+      return NextResponse.json({ error: 'Password confirmation required', code: STEP_UP_REQUIRED }, { status: 403 })
+    }
+
+    // The script resets the working tree to the version on GitHub, or to the last
+    // one it knows if GitHub does not answer. Asked now, the cache may be hours old.
+    const { unpublished, failed } = await updateChecker.checkForUpdates(true)
+    if ((unpublished || failed) && body?.discardLocal !== true) {
+      const code = failed ? 'check_failed' : 'unpublished'
+      return NextResponse.json({ error: 'The running version was not found on GitHub', code }, { status: 409 })
+    }
 
     // Resolve paths
     const installDir = path.resolve(process.cwd(), '..')
@@ -39,6 +48,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(
         {
           error: 'readOnlyFilesystem',
+          code: 'read_only',
           message: `The install directory is read-only (systemd ProtectSystem=strict). The systemd unit must allow write access to the full project directory.`,
           fixCommand: fixCmd,
         },

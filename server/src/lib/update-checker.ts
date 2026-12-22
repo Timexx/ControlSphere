@@ -29,6 +29,13 @@ export interface UpdateInfo {
   commits: CommitInfo[]
   checkedAt: string
   lastLogPath: string | null
+  /**
+   * GitHub does not know the running commit. An update resets the working tree
+   * to the version there, so commits that were never pushed would be lost.
+   */
+  unpublished?: boolean
+  /** GitHub could not be asked; the rest is the last known state */
+  failed?: boolean
 }
 
 // ── Constants ──────────────────────────────────────────────────────────
@@ -189,8 +196,9 @@ class UpdateChecker {
     } catch (err) {
       console.error('[UpdateChecker] GitHub check failed:', err)
       // Return stale cache or empty result
-      if (this.cache) return this.cache
+      if (this.cache) return { ...this.cache, failed: true }
       return {
+        failed: true,
         available: false,
         currentVersion: this.currentVersion,
         currentSha: sha,
@@ -219,6 +227,7 @@ class UpdateChecker {
 
     this.cache = {
       available,
+      unpublished: true,
       currentVersion: this.currentVersion,
       currentSha: this.currentSha,
       latestSha,

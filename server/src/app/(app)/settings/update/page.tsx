@@ -1,11 +1,5 @@
-'use client'
+import ServerUpdate from '@/components/settings/update/ServerUpdate'
 
-import SystemUpdateCard from '@/components/SystemUpdateCard'
-
-export default function UpdateSettingsPage() {
-  return (
-    <div className="max-w-3xl">
-      <SystemUpdateCard />
-    </div>
-  )
+export default function UpdatePage() {
+  return <ServerUpdate />
 }

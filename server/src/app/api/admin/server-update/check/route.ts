@@ -2,11 +2,14 @@ import { NextRequest, NextResponse } from 'next/server'
 import fs from 'fs'
 import path from 'path'
 import { prisma } from '@/lib/prisma'
+import { guardRole } from '@/lib/route-guards'
 import { updateChecker } from '@/lib/update-checker'
 
 export const dynamic = 'force-dynamic'
 
 export async function GET(request: NextRequest) {
+  const guard = await guardRole('admin')
+  if (!guard.ok) return guard.response
   try {
     const force = request.nextUrl.searchParams.get('force') === 'true'
     const info = await updateChecker.checkForUpdates(force)
