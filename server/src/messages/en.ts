@@ -106,6 +106,14 @@ const messages = {
       agentOutdated: 'The agent is too old for the CVE check',
       kernelNotCovered: 'The Raspberry Pi kernel is not covered'
     },
+    agent: {
+      baselineCreated: 'Initial state recorded, changes are reported from now on',
+      noSshServer: 'No SSH server installed',
+      noLoginLog: 'Neither journal nor log file found',
+      noPackageManager: 'No supported package manager',
+      notOnWindows: 'Not available on Windows',
+      starting: 'Starting'
+    },
     inactive: '{count, plural, one {# check not active} other {# checks not active}}'
   },
   vulnerablePackages: {

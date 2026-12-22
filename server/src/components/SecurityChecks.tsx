@@ -36,6 +36,16 @@ export function vulnerabilityReasonKey(detail: string | null, isWindows: boolean
   }
 }
 
+/** Fixed texts of the agent. Anything else is an error message, shown as it is. */
+const AGENT_DETAILS: Record<string, string> = {
+  'baseline created': 'agent.baselineCreated',
+  'no SSH server installed': 'agent.noSshServer',
+  'neither journal nor log file found': 'agent.noLoginLog',
+  'no supported package manager': 'agent.noPackageManager',
+  'not supported on Windows': 'agent.notOnWindows',
+  starting: 'agent.starting'
+}
+
 const STATUS_STYLES: Record<SecurityCheckStatus, { icon: typeof CheckCircle2; tone: string }> = {
   ok: { icon: CheckCircle2, tone: 'text-emerald-300' },
   unavailable: { icon: MinusCircle, tone: 'text-slate-400' },
@@ -58,7 +68,9 @@ export default function SecurityChecks({ checks, isWindows }: { checks: Security
         {checks.map((check) => {
           const { icon: Icon, tone } = STATUS_STYLES[check.status]
           const isVulnerabilities = check.id === 'vulnerabilities'
-          const reasonKey = isVulnerabilities ? vulnerabilityReasonKey(check.detail, isWindows) : null
+          const reasonKey = isVulnerabilities
+            ? vulnerabilityReasonKey(check.detail, isWindows)
+            : AGENT_DETAILS[check.detail ?? '']
           const detail = reasonKey ? t(reasonKey) : check.detail
           return (
             <li key={check.id} className="rounded-lg border border-slate-800 bg-[#0C121A]/70 p-3 space-y-1">
