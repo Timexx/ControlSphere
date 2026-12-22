@@ -33,8 +33,6 @@ export interface NotificationTexts {
     criticalTitle: (count: number, host: string) => string
     highTitle: (count: number, host: string) => string
     description: (host: string, critical: number, high: number) => string
-    truncated: (shown: number, total: number) => string
-    fixedIn: (version: string) => string
   }
   scanCompleted: { title: (host: string) => string; description: (packages: number) => string }
   machineUpdates: { title: (count: number, host: string) => string; description: (host: string) => string }
@@ -81,8 +79,6 @@ const en: NotificationTexts = {
     highTitle: (n, host) => `${n} New High ${plural(n, 'Vulnerability', 'Vulnerabilities')} on ${host}`,
     description: (host, critical, high) =>
       `New fixable vulnerabilities were found on ${host}: ${critical} critical, ${high} high.`,
-    truncated: (shown, total) => `Showing ${shown} of ${total}.`,
-    fixedIn: version => `fixed in ${version}`,
   },
   scanCompleted: {
     title: host => `Security Scan Completed: ${host}`,
@@ -174,8 +170,6 @@ const de: NotificationTexts = {
       `${n} neue ${plural(n, 'Schwachstelle', 'Schwachstellen')} mit hohem Schweregrad auf ${host}`,
     description: (host, critical, high) =>
       `Auf ${host} wurden neue behebbare Schwachstellen gefunden: ${critical} kritisch, ${high} hoch.`,
-    truncated: (shown, total) => `Angezeigt werden ${shown} von ${total}.`,
-    fixedIn: version => `behoben in ${version}`,
   },
   scanCompleted: {
     title: host => `Sicherheitsscan abgeschlossen: ${host}`,

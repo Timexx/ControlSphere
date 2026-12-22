@@ -159,13 +159,48 @@ describe('bulk jobs', () => {
   })
 
   it.each([
-    ['SUCCESS', { succeeded: 3, failed: 0 }, 'succeeded on all 3 machines'],
-    ['FAILED', {}, 'failed on 1 of 3 machines'],
+    ['SUCCESS', { succeeded: 3, failed: 0 }, 'Successful on 3 of 3 machines'],
+    ['FAILED', {}, 'failed on 1 machine'],
     ['ABORTED', {}, 'was aborted'],
   ])('reports the result %s', async (status, counts, expected) => {
     await start({}, modes)
     await emit('job_finished', { ...job, ...counts, status })
     expect(mail().text).toContain(expected)
+  })
+
+  it.each(['FAILED', 'ABORTED'])('sends a %s job at once although jobs are collected', async (status) => {
+    await start()
+    await emit('job_finished', { ...job, status })
+    expect(mocks.sendEmail).toHaveBeenCalledTimes(1)
+    expect(mail().text).toContain('because a job failed')
+    expect(buffered()).toBe(0)
+  })
+
+  it('sends a failed job at once without a report schedule', async () => {
+    await start({ digestEnabled: false })
+    await emit('job_finished', { ...job, status: 'FAILED' })
+    expect(mocks.sendEmail).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a successful job for the report', async () => {
+    await start()
+    await emit('job_finished', { ...job, succeeded: 3, failed: 0, status: 'SUCCESS' })
+    expect(mocks.sendEmail).not.toHaveBeenCalled()
+    expect(buffered()).toBe(1)
+  })
+
+  it('stays silent when switched off', async () => {
+    await start({}, { bulkJobCompleted: 'off' })
+    await emit('job_finished', { ...job, status: 'FAILED' })
+    expect(mocks.sendEmail).not.toHaveBeenCalled()
+    expect(buffered()).toBe(0)
+  })
+
+  it('applies the rate limit to failed jobs', async () => {
+    await start()
+    for (let i = 0; i < 12; i++) await emit('job_finished', { ...job, jobId: `j${i}`, status: 'FAILED' })
+    expect(mocks.sendEmail).toHaveBeenCalledTimes(10)
+    expect(buffered()).toBe(2)
   })
 })
 
@@ -181,8 +216,8 @@ describe('vulnerabilities', () => {
   it('reports critical findings with at most ten lines', async () => {
     await start()
     await emit('vulnerabilities_found', found(2, 10))
-    expect(mail().subject).toContain('2 New Critical Vulnerabilities on host-m1')
-    expect(mail().text).toContain('CVE-2026-1000: openssl · fixed in 3.0.2')
+    expect(mail().subject).toBe('host-m1: 2 new critical vulnerabilities')
+    expect(mail().text).toContain('- CVE-2026-1000  critical\n  openssl · fixed in 3.0.2')
     expect(mail().text).toContain('Showing 10 of 12.')
     expect(mail().text).not.toContain('CVE-2026-1010')
   })
@@ -225,8 +260,8 @@ describe('language and escaping', () => {
     mocks.state.language = 'de'
     await start()
     await registered('m1')
-    expect(mail().subject).toBe('ControlSphere: Neuer Agent registriert: m1')
-    expect(mail().text).toContain('Ereignis: Neuer Agent registriert')
+    expect(mail().subject).toBe('Neuer Agent registriert: m1')
+    expect(mail().text).toContain('m1 ist neu dabei.')
   })
 
   it('writes a German digest', async () => {
@@ -234,15 +269,15 @@ describe('language and escaping', () => {
     await start()
     await offline('m1')
     await runDigest()
-    expect(mail().text).toContain('1 Ereignis\n')
-    expect(mail().text).toContain('[Agent offline] Agent offline: m1')
+    expect(mail().subject).toBe('1 Ereignis seit dem letzten Bericht')
+    expect(mail().text).toContain('SEIT DEM LETZTEN BERICHT\n- Agent offline: m1')
   })
 
   it('writes English mails otherwise', async () => {
     mocks.state.language = 'fr'
     await start()
     await registered('m1')
-    expect(mail().subject).toBe('ControlSphere: New Agent Registered: m1')
+    expect(mail().subject).toBe('New Agent Registered: m1')
   })
 
   it('escapes HTML from agents', async () => {

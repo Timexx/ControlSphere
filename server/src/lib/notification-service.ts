@@ -17,6 +17,9 @@ import {
 } from './email-templates'
 import { DigestBuffer } from './digest-buffer'
 import { getNotificationTexts, type NotificationTexts } from './notification-texts'
+import type { ImmediateDetail } from './email/immediate'
+import { loadEvent, loadJob, loadMachineIp, loadOffline, loadVulnerabilityDetails } from './email/immediate-data'
+import { loadReportData } from './email/report-data'
 
 interface NotificationConfig {
   enabled: boolean
@@ -139,6 +142,16 @@ interface NotificationContent {
   machineId?: string
   severity?: string
   extra?: Record<string, string>
+  tag?: string
+  summary?: string
+  attempts?: number
+}
+
+interface NotifyOptions {
+  /** Loaded only if the mail goes out immediately */
+  details?: () => Promise<ImmediateDetail>
+  /** Sent immediately although the event is collected, unless it is switched off */
+  urgent?: boolean
 }
 
 async function dispatchImmediate(
@@ -146,7 +159,8 @@ async function dispatchImmediate(
   eventKey: NotificationEventKey,
   content: NotificationContent,
   serverUrl: string | null,
-  lang: string
+  lang: string,
+  details: NotifyOptions['details']
 ): Promise<void> {
   if (isRateLimited(eventKey)) {
     if (cfg.digestEnabled) getDigestBuffer().add({ event: eventKey, ...content, timestamp: new Date() })
@@ -157,13 +171,23 @@ async function dispatchImmediate(
   const recipients = parseRecipients(cfg.recipientEmails)
   if (recipients.length === 0) return
 
-  const { subject, html, text } = renderImmediateEmail({
-    event: eventKey,
-    timestamp: new Date(),
-    ...content,
-    serverUrl,
-    lang,
-  })
+  let detail: ImmediateDetail | undefined
+  try {
+    detail = await details?.()
+  } catch (err) {
+    console.error(`[notifications] details for "${eventKey}" could not be loaded:`, err)
+  }
+
+  const input = { ...content, event: eventKey, timestamp: new Date(), serverUrl, lang }
+  let mail: ReturnType<typeof renderImmediateEmail>
+  try {
+    mail = renderImmediateEmail({ ...input, detail })
+  } catch (err) {
+    // Unexpected details must not cost the mail: the short note needs none
+    console.error(`[notifications] mail for "${eventKey}" could not be built with its details:`, err)
+    mail = renderImmediateEmail(input)
+  }
+  const { subject, html, text } = mail
 
   const smtp = buildSmtpConfig(cfg)
   await sendEmail(smtp, {
@@ -180,7 +204,8 @@ async function dispatchImmediate(
 
 async function maybeNotify(
   eventKey: NotificationEventKey,
-  build: (texts: NotificationTexts) => NotificationContent
+  build: (texts: NotificationTexts) => NotificationContent,
+  { details, urgent }: NotifyOptions = {}
 ): Promise<void> {
   try {
     const cfg = await getConfig()
@@ -190,13 +215,14 @@ async function maybeNotify(
     const mode = getMode(settings, eventKey)
 
     if (mode === 'off') return
-    if (mode === 'digest' && !cfg.digestEnabled) return
+    const immediately = urgent || mode === 'immediate'
+    if (!immediately && !cfg.digestEnabled) return
 
     const [serverUrl, lang] = await Promise.all([getServerUrl(), getAdminLanguage()])
     const content = build(getNotificationTexts(lang))
 
-    if (mode === 'immediate') {
-      await dispatchImmediate(cfg, eventKey, content, serverUrl, lang)
+    if (immediately) {
+      await dispatchImmediate(cfg, eventKey, content, serverUrl, lang, details)
     } else if (mode === 'digest') {
       getDigestBuffer().add({ event: eventKey, ...content, timestamp: new Date() })
     }
@@ -241,21 +267,28 @@ async function getMachineName(machineId: string): Promise<string> {
 async function onSecurityEvent(data: unknown): Promise<void> {
   const { machineId, event } = data as {
     machineId: string
-    event: { type: string; severity: string; message: string }
+    event: { id?: string; type: string; severity?: string; message?: string; details?: unknown }
   }
 
   let eventKey: NotificationEventKey = 'securityEvent'
   if (event.type === 'integrity') eventKey = 'integrityViolation'
 
+  // Events relayed from the agent connection carry details instead of a message
+  const message = event.message ?? (typeof event.details === 'string' ? event.details : event.type)
+  const attempts = event.type === 'failed_auth' ? Number(/^(\d+) failed login/.exec(message)?.[1]) || undefined : undefined
+  const tag = eventKey === 'integrityViolation' ? undefined : event.type === 'failed_auth' ? event.type : message
+
   const machineName = await getMachineName(machineId)
   await maybeNotify(eventKey, t => ({
-    title: t.securityEvent.title(event.message),
+    title: t.securityEvent.title(message),
     description: t.securityEvent.description(machineName),
     machineName,
     machineId,
     severity: event.severity,
     extra: { [t.labels.type]: event.type },
-  }))
+    tag,
+    attempts,
+  }), { details: () => loadEvent(event.id, event.type, message) })
 }
 
 async function onScanCompleted(data: unknown): Promise<void> {
@@ -318,21 +351,19 @@ async function onVulnerabilitiesFound(data: unknown): Promise<void> {
 
   await maybeNotify(critical > 0 ? 'criticalCve' : 'highCve', t => {
     const texts = t.vulnerabilities
-    // One row per CVE; several affected packages share it
-    const rows: Record<string, string> = {}
-    for (const item of listed) {
-      const line = [item.packageName, item.fixedVersion && texts.fixedIn(item.fixedVersion)].filter(Boolean).join(' · ')
-      rows[item.cveId] = rows[item.cveId] ? `${rows[item.cveId]}; ${line}` : line
-    }
-    const total = critical + high
-    const description = texts.description(machineName, critical, high)
     return {
       title: critical > 0 ? texts.criticalTitle(critical, machineName) : texts.highTitle(high, machineName),
-      description: total > listed.length ? `${description} ${texts.truncated(listed.length, total)}` : description,
+      description: texts.description(machineName, critical, high),
       machineName, machineId,
       severity: critical > 0 ? 'critical' : 'high',
-      extra: rows,
     }
+  }, {
+    details: async () => ({
+      kind: 'vulnerabilities',
+      critical,
+      high,
+      items: await loadVulnerabilityDetails(machineId, listed),
+    }),
   })
 }
 
@@ -350,13 +381,14 @@ async function onJobFinished(data: unknown): Promise<void> {
     return {
       title: texts.title(job.name),
       description: texts.description(job),
+      summary: texts.description(job),
       extra: {
         [t.labels.succeeded]: String(job.succeeded),
         [t.labels.failed]: String(job.failed),
         [t.labels.total]: String(job.total),
       },
     }
-  })
+  }, { urgent: job.status !== 'SUCCESS', details: () => loadJob(job) })
 }
 
 async function onUpdateAvailable(data: unknown): Promise<void> {
@@ -365,7 +397,7 @@ async function onUpdateAvailable(data: unknown): Promise<void> {
     title: t.serverUpdate.title,
     description: t.serverUpdate.description(aheadBy),
     extra: { [t.labels.commitsAhead]: String(aheadBy) },
-  }))
+  }), { details: async () => ({ kind: 'server', aheadBy }) })
 }
 
 async function onAuditLog(data: unknown): Promise<void> {
@@ -388,7 +420,9 @@ async function onAuditLog(data: unknown): Promise<void> {
         title: t.userCreated.title(username || t.unknownUser),
         description: t.userCreated.description,
         extra: { [t.labels.username]: username || t.unknownUser, [t.labels.role]: role },
-      }))
+      }), username ? {
+        details: async () => ({ kind: 'user', action: 'created', username, role, by: parsed.createdBy }),
+      } : {})
       break
     }
     case 'USER_ROLE_CHANGED': {
@@ -404,7 +438,11 @@ async function onAuditLog(data: unknown): Promise<void> {
           [t.labels.newRole]: newRole,
           ...(oldRole ? { [t.labels.previousRole]: oldRole } : {}),
         },
-      }))
+      }), username ? {
+        details: async () => ({
+          kind: 'user', action: 'role', username, role: newRole, previousRole: oldRole, by: parsed.changedBy,
+        }),
+      } : {})
       break
     }
     case 'USER_DEACTIVATED': {
@@ -413,7 +451,9 @@ async function onAuditLog(data: unknown): Promise<void> {
         title: t.userDeactivated.title(username || t.unknownUser),
         description: t.userDeactivated.description,
         extra: { [t.labels.username]: username || t.unknownUser },
-      }))
+      }), username ? {
+        details: async () => ({ kind: 'user', action: 'deactivated', username, by: parsed.changedBy }),
+      } : {})
       break
     }
     case 'USER_LOGIN_BLOCKED': {
@@ -422,7 +462,9 @@ async function onAuditLog(data: unknown): Promise<void> {
         title: t.loginBlocked.title,
         description: t.loginBlocked.description(username || t.unknownUser),
         extra: { [t.labels.username]: username || t.unknownUser },
-      }))
+      }), username ? {
+        details: async () => ({ kind: 'user', action: 'blocked', username, ip: parsed.ip }),
+      } : {})
       break
     }
     case 'MACHINE_DELETED': {
@@ -434,7 +476,7 @@ async function onAuditLog(data: unknown): Promise<void> {
         machineName: hostname,
         machineId,
         extra: hostname !== machineId ? { [t.labels.hostname]: hostname } : {},
-      }))
+      }), { details: async () => ({ kind: 'machine', action: 'deleted', ip: parsed.ip }) })
       break
     }
     default:
@@ -450,7 +492,7 @@ async function onAgentRegistered(data: unknown): Promise<void> {
     description: t.agentRegistered.description,
     machineName: hostname,
     machineId,
-  }))
+  }), { details: async () => ({ kind: 'machine', action: 'registered', ip: await loadMachineIp(machineId) }) })
 }
 
 async function onMachineOffline(data: unknown): Promise<void> {
@@ -460,7 +502,7 @@ async function onMachineOffline(data: unknown): Promise<void> {
     description: t.agentOffline.description(hostname),
     machineName: hostname,
     machineId,
-  }))
+  }), { details: () => loadOffline(machineId) })
 }
 
 async function onSecurityEventsResolved(data: unknown): Promise<void> {
@@ -491,6 +533,10 @@ function msUntilNextDigest(hour: number, minute: number, days: number[]): number
   return 86_400_000
 }
 
+function parseDays(raw: string): number[] {
+  return raw.split(',').map(Number).filter(n => !isNaN(n))
+}
+
 async function sendDigest(): Promise<void> {
   const buffer = getDigestBuffer()
   if (buffer.size === 0) {
@@ -508,7 +554,16 @@ async function sendDigest(): Promise<void> {
     const [serverUrl, lang] = await Promise.all([getServerUrl(), getAdminLanguage()])
     const snapshot = buffer.snapshot()
     const { items, dropped } = snapshot
-    const { subject, html, text } = renderDigestEmail({ items, date: new Date(), serverUrl, lang })
+    const now = new Date()
+    const { situation, pulse } = await loadReportData(now)
+    const schedule = {
+      hour: cfg.digestHour,
+      minute: cfg.digestMinute ?? 0,
+      days: parseDays(cfg.digestDays),
+    }
+    const { subject, html, text } = renderDigestEmail({
+      items, dropped, date: now, serverUrl, lang, situation, pulse, schedule,
+    })
     const smtp = buildSmtpConfig(cfg)
 
     await sendEmail(smtp, { to: recipients, subject, html, text, eventKey: 'digest' })
@@ -531,7 +586,7 @@ function scheduleNextDigest(): void {
       setDigestTimer(null)
       return
     }
-    const days = cfg.digestDays.split(',').map(Number).filter(n => !isNaN(n))
+    const days = parseDays(cfg.digestDays)
     const ms = msUntilNextDigest(cfg.digestHour, cfg.digestMinute ?? 0, days)
     setDigestTimer(setTimeout(() => { sendDigest() }, ms))
   }).catch(err => console.error('[notifications] scheduleNextDigest error:', err))
