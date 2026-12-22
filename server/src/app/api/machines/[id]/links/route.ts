@@ -2,13 +2,16 @@ import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import { guardMachineAccess } from '@/lib/route-guards'
 
-function normalizeUrl(url: string): string {
-  const trimmed = url.trim()
-  if (!trimmed) return ''
-  if (/^https?:\/\//i.test(trimmed)) {
-    return trimmed
+/** Links are opened with a click, so nothing but web addresses (no javascript:, no file:). */
+function parseWebUrl(input: unknown): string | null {
+  const text = typeof input === 'string' ? input.trim() : ''
+  if (!text) return null
+  try {
+    const url = new URL(/^[a-z][a-z\d+.-]*:(?!\d)/i.test(text) ? text : `https://${text}`)
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : null
+  } catch {
+    return null
   }
-  return `https://${trimmed}`
 }
 
 export async function POST(
@@ -21,12 +24,12 @@ export async function POST(
   try {
     const body = await request.json()
     const title = typeof body.title === 'string' ? body.title.trim() : ''
-    const url = typeof body.url === 'string' ? body.url : ''
+    const url = parseWebUrl(body.url)
     const description = typeof body.description === 'string'
       ? body.description.trim() || null
       : null
 
-    if (!title || !url) {
+    if (!title || !body.url) {
       return NextResponse.json(
         { error: 'Titel und URL sind erforderlich' },
         { status: 400 }
@@ -45,21 +48,13 @@ export async function POST(
       )
     }
 
-    const normalizedUrl = normalizeUrl(url)
-    try {
-      new URL(normalizedUrl)
-    } catch (error) {
-      return NextResponse.json(
-        { error: 'Ungültige URL' },
-        { status: 400 }
-      )
-    }
+    if (!url) return NextResponse.json({ error: 'Ungültige URL' }, { status: 400 })
 
     const link = await prisma.machineLink.create({
       data: {
         machineId: machine.id,
         title,
-        url: normalizedUrl,
+        url,
         description,
       }
     })
@@ -71,6 +66,34 @@ export async function POST(
       { error: 'Failed to create link' },
       { status: 500 }
     )
+  }
+}
+
+export async function PATCH(
+  request: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  const { id } = await params
+  const guard = await guardMachineAccess(id, 'write')
+  if (!guard.ok) return guard.response
+  try {
+    const body = await request.json().catch(() => null)
+    const linkId = typeof body?.linkId === 'string' ? body.linkId : ''
+    const title = typeof body?.title === 'string' ? body.title.trim() : ''
+    const url = parseWebUrl(body?.url)
+    if (!linkId || !title) {
+      return NextResponse.json({ error: 'Titel und URL sind erforderlich' }, { status: 400 })
+    }
+    if (!url) return NextResponse.json({ error: 'Ungültige URL' }, { status: 400 })
+
+    // The machine is part of the condition: the access check above only covers this one
+    const { count } = await prisma.machineLink.updateMany({ where: { id: linkId, machineId: id }, data: { title, url } })
+    if (count === 0) return NextResponse.json({ error: 'Link not found' }, { status: 404 })
+
+    return NextResponse.json({ link: await prisma.machineLink.findUnique({ where: { id: linkId } }) })
+  } catch (error) {
+    console.error('Error updating machine link:', error)
+    return NextResponse.json({ error: 'Failed to update link' }, { status: 500 })
   }
 }
 
