@@ -2,12 +2,9 @@ import login from './login'
 import languageSetup from './languageSetup'
 import severity from './severity'
 import securityChecks from './securityChecks'
-import vulnerablePackages from './vulnerablePackages'
 import remote from './remote'
 import bulkManagement from './bulkManagement'
-import bulkAuth from './bulkAuth'
 import security from './security'
-import securityDetail from './securityDetail'
 import auditLogs from './auditLogs'
 import addAgentModal from './addAgentModal'
 import serverSetup from './serverSetup'
@@ -21,18 +18,18 @@ import machinePage from './machinePage'
 import machineSecurity from './machineSecurity'
 import terminalDock from './terminalDock'
 import stepUp from './stepUp'
+import serverUpdate from './serverUpdate'
+import serverLogs from './serverLogs'
+import errorPages from './errorPages'
 
 const messages = {
   login,
   languageSetup,
   severity,
   securityChecks,
-  vulnerablePackages,
   remote,
   bulkManagement,
-  bulkAuth,
   security,
-  securityDetail,
   auditLogs,
   addAgentModal,
   serverSetup,
@@ -46,6 +43,9 @@ const messages = {
   machineSecurity,
   terminalDock,
   stepUp,
+  serverUpdate,
+  serverLogs,
+  errorPages,
 }
 
 export default messages

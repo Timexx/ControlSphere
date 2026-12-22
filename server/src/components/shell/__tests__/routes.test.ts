@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { activeSection, isMigrated, visiblePages, type Role } from '../routes'
+import { activeSection, visiblePages, type Role } from '../routes'
 import { formatClock } from '../clock'
 
 const sections = (role: Role | null) => visiblePages(role).map((p) => p.section)
@@ -19,11 +19,6 @@ describe('routes', () => {
     expect(activeSection('/securityx')).toBeNull()
   })
 
-  it('knows the pages with the new design', () => {
-    expect(isMigrated('/')).toBe(true)
-    expect(isMigrated('/machine/abc')).toBe(true)
-    expect(isMigrated('/security')).toBe(false)
-  })
 })
 
 describe('formatClock', () => {

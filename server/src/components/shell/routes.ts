@@ -29,6 +29,3 @@ export function activeSection(pathname: string): Section | null {
   if (pathname === '/' || isBelow(pathname, '/machine')) return 'overview'
   return PAGES.find((page) => page.href !== '/' && isBelow(pathname, page.href))?.section ?? null
 }
-
-/** Pages with the new design; all others get a dark box so they stay readable. */
-export const isMigrated = (pathname: string): boolean => pathname === '/' || pathname.startsWith('/machine/')

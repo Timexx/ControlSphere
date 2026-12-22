@@ -60,7 +60,7 @@ export default function CommandOutput({ result, className, emptyHint }: CommandO
       role="log"
       tabIndex={0}
       onScroll={handleScroll}
-      className={cn('overflow-y-auto bg-[#0f161d] p-6 font-mono text-sm text-cyan-300', className)}
+      className={cn('overflow-y-auto font-mono', className)}
     >
       {spans.length > 0 ? (
         <pre className="whitespace-pre-wrap break-words">
@@ -71,7 +71,7 @@ export default function CommandOutput({ result, className, emptyHint }: CommandO
           ))}
         </pre>
       ) : (
-        <div className="flex h-full flex-col items-center justify-center gap-3 text-slate-500">
+        <div className="flex h-full flex-col items-center justify-center gap-3 text-mut">
           {running && <Loader2 className="h-8 w-8 animate-spin" />}
           <span>{emptyHint ?? t(running ? 'waitingForOutput' : 'noOutput')}</span>
         </div>

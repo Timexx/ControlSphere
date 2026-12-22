@@ -8,7 +8,6 @@ import { AsideSlotContext } from './shell/aside-context'
 import CommandPalette from './shell/CommandPalette'
 import Notices from './shell/Notices'
 import Rail from './shell/Rail'
-import { isMigrated } from './shell/routes'
 import TopBar from './shell/TopBar'
 import { useShellStatus } from './shell/useShellStatus'
 
@@ -37,13 +36,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
             <TopBar onSearch={() => setPaletteOpen(true)} onAddMachine={addMachine} />
             <Notices />
             <main className="min-w-0 flex-1">
-              {isMigrated(pathname) ? (
-                <div className="[container:page/inline-size]">{children}</div>
-              ) : (
-                <div data-theme="dark" className="legacy mt-4 rounded-card bg-[#050505] p-4 text-[#E0E0E0] min-[600px]:p-6">
-                  {children}
-                </div>
-              )}
+              <div className="[container:page/inline-size]">{children}</div>
             </main>
           </div>
           {/* Filled by ShellAside; takes no space while empty */}
@@ -56,14 +49,5 @@ export default function AppShell({ children }: { children: ReactNode }) {
         {addingMachine && <AddAgentModal onClose={() => setAddingMachine(false)} />}
       </div>
     </AsideSlotContext.Provider>
-  )
-}
-
-export function BackgroundLayers() {
-  return (
-    <>
-      <div className="absolute inset-0 bg-[#05080d]" />
-      <div className="absolute inset-0 opacity-[0.08]" style={{ backgroundImage: 'radial-gradient(circle at 20% 20%, rgba(0,243,255,0.12), transparent 26%), radial-gradient(circle at 80% 0%, rgba(255,0,85,0.08), transparent 20%), radial-gradient(circle at 70% 70%, rgba(112,0,255,0.08), transparent 24%)' }} />
-    </>
   )
 }
