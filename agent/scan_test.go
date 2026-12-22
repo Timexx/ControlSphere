@@ -15,7 +15,6 @@ import (
 // brokenPlatform cannot read its packages.
 type brokenPlatform struct{ platform.Platform }
 
-func (brokenPlatform) GetOSInfo() platform.OSInfo {
 	return platform.OSInfo{ID: "debian", VersionID: "13"}
 }
 func (brokenPlatform) CollectPackages() ([]platform.PackageInfo, platform.PackageSummary, error) {

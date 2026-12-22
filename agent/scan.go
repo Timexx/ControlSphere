@@ -30,7 +30,6 @@ type CheckStatus = platform.CheckStatus
 // Checks and no results, which is not the same as "nothing found".
 type ScanPayload struct {
 	MachineID         string                 `json:"machineId"`
-	OSInfo            OSInfo                 `json:"osInfo"`
 	Packages          []PackageInfo          `json:"packages,omitempty"`
 	Summary           *ScanSummary           `json:"summary,omitempty"`
 	ConfigFindings    []SecurityFinding      `json:"configFindings"`
@@ -95,7 +94,6 @@ func (a *Agent) runScan() error {
 	}
 	payload := ScanPayload{
 		MachineID: a.machineID(),
-		OSInfo:    platform.Current.GetOSInfo(),
 		Checks:    map[string]CheckStatus{},
 	}
 
