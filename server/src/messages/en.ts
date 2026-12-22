@@ -79,7 +79,46 @@ const messages = {
     critical: 'Critical',
     high: 'High',
     medium: 'Medium',
-    low: 'Low'
+    low: 'Low',
+    unknown: 'Unknown',
+    info: 'Info'
+  },
+  securityChecks: {
+    title: 'Security checks',
+    names: {
+      packages: 'Package list',
+      integrity: 'File integrity',
+      config: 'SSH configuration',
+      logins: 'Login monitoring',
+      vulnerabilities: 'CVE check'
+    },
+    status: {
+      ok: 'Active',
+      unavailable: 'Check not active',
+      error: 'Check failed',
+      stale: 'Outdated',
+      unknown: 'No result yet'
+    },
+    updateAgent: 'Update the agent',
+    reason: {
+      unsupportedSystem: 'CVE coverage is not available for this system',
+      unsupportedWindows: 'CVE coverage is not available for Windows software',
+      agentOutdated: 'The agent is too old for the CVE check',
+      kernelNotCovered: 'The Raspberry Pi kernel is not covered'
+    },
+    inactive: '{count, plural, one {# check not active} other {# checks not active}}'
+  },
+  vulnerablePackages: {
+    restartPending: 'A new kernel is installed. It only becomes active after a restart.',
+    runningKernel: 'Running kernel',
+    fixedIn: 'Fixed in {version}',
+    none: 'No vulnerabilities that an update can fix.',
+    incomplete: 'No complete result yet.',
+    unfixed: 'Without an available fix ({count, number})',
+    loading: 'Loading…',
+    loadMore: 'Load more',
+    loadFailed: 'Loading failed.',
+    retry: 'Try again'
   },
   appShell: {
     nav: {
@@ -343,12 +382,14 @@ const messages = {
       title: 'Security Center',
       open: '{count, plural, one {# event} other {# events}} open • {severity}',
       safe: 'No open events • System secure',
+      notFullyChecked: 'Not fully checked',
       vulnerabilitiesFound: 'Vulnerabilities found — view details',
       severity: {
         critical: 'Critical',
         high: 'High',
         medium: 'Medium',
         low: 'Low',
+        unknown: 'Unknown',
         info: 'Info'
       }
     },
@@ -584,7 +625,8 @@ const messages = {
       critical: 'Critical',
       high: 'High',
       medium: 'Medium',
-      low: 'Low'
+      low: 'Low',
+      unknown: 'Unknown'
     },
     header: {
       eyebrow: 'Security Center',
@@ -594,6 +636,7 @@ const messages = {
     badges: {
       systems: '{count, plural, one {# system} other {# systems}}',
       stable: '{count, plural, one {# stable} other {# stable}}',
+      unchecked: '{count} not fully checked',
       open: '{count, plural, one {# open} other {# open}}'
     },
     states: {
@@ -601,67 +644,71 @@ const messages = {
       empty: 'No systems found.'
     },
     cveSync: {
-      eyebrow: 'CVE mirror',
-      title: 'CVE Sync & Matching',
-      subtitle: 'Uses OSV data and installed ecosystems to keep vulnerability definitions current.',
-      automatic: 'Automatic trigger: every 2 hours after the server starts (scoped to detected package ecosystems).',
-      manual: 'Manual trigger: run an immediate sync to refresh CVE data now.',
+      eyebrow: 'Vulnerabilities',
+      title: 'CVE check',
+      subtitle: 'Compares the installed packages with the OSV database.',
+      automatic: 'Automatic: daily and whenever packages change.',
+      manual: 'Manual: admins can start a check right away.',
       beta: 'Beta Phase: This system is still in development and may potentially miss some security vulnerabilities.',
-      button: 'Run CVE sync now',
-      buttonLoading: 'Syncing...',
-      state: 'Status: {status} • Last sync: {lastSync}',
+      button: 'Check now',
+      buttonLoading: 'Starting...',
+      lastSync: 'Last check',
       stateUnknown: 'unknown',
+      running: 'Check running...',
+      progress: '{done, number} of {total, number} records',
       status: {
-        started: 'Manual CVE sync started.',
-        alreadyRunning: 'A CVE sync is already running.',
-        failed: 'CVE sync failed to start.'
+        started: 'Check started.',
+        alreadyRunning: 'A check is already running.',
+        forbidden: 'Only admins can start the check.',
+        failed: 'The check could not be started.'
       },
-      viewMirror: 'View CVE mirror',
-      mode: 'Mode: {mode}',
-      coverage: 'Ecosystems: {count} • CVEs: {total}',
-      infoButton: 'CVE source information'
+      viewMirror: 'View CVE list',
+      infoButton: 'How the CVE check works'
     },
     cveInfoDialog: {
-      title: 'CVE Data Sources',
-      subtitle: 'Information about the CVE sources and ecosystems used',
+      title: 'How the CVE check works',
+      subtitle: 'Data source and coverage',
       source: {
-        title: 'Data Source',
-        description: 'CVE data is sourced from the Open Source Vulnerabilities (OSV) database, a comprehensive source for security vulnerabilities in open-source software.',
+        title: 'Data source',
+        description: 'The server looks up the source packages of your machines in the OSV (Open Source Vulnerabilities) database.',
         api: {
-          label: 'OSV Batch API'
-        },
-        storage: {
-          label: 'Google Cloud Storage'
+          label: 'OSV API'
         }
       },
       ecosystems: {
-        title: 'Supported Ecosystems'
+        title: 'Supported systems',
+        windows: 'Windows software is not checked.'
       },
       updateCycle: {
-        title: 'Update Cycle',
-        description: 'The server automatically synchronizes the CVE database every 24 hours. You can also manually trigger a synchronization to get the latest security information.'
+        title: 'When does it run?',
+        description: 'Daily, when the packages of a machine change, and on demand.'
       },
       note: {
         title: 'Note:',
-        description: 'All CVE data is stored centrally on the server and matched against the installed packages on your systems. This ensures consistent and trustworthy vulnerability detection.'
+        description: 'The counts per severity only include what an update can fix. CVEs without an available fix are listed separately.'
       }
     },
     cveDialog: {
-      title: 'CVE Mirror',
-      subtitle: 'Latest mirrored CVEs with source links and publish dates.',
+      title: 'CVEs on your machines',
+      subtitle: 'Most severe first.',
       loading: 'Loading CVEs...',
-      empty: 'No CVEs mirrored yet.',
-      published: 'Published: {date}',
+      empty: 'No CVEs found yet.',
       searchPlaceholder: 'Search by ID or description',
       filterSeverity: 'Severity',
       filterAll: 'All',
-      noResults: 'No CVEs match your filters.'
+      noResults: 'No CVEs match your filters.',
+      machines: 'Machines:',
+      fixable: 'Update available:',
+      yes: 'Yes',
+      no: 'No',
+      loadMore: 'Load more'
     },
     cards: {
       status: {
         good: 'Secure',
         warn: 'Attention',
-        critical: 'Critical'
+        critical: 'Critical',
+        unknown: 'Not fully checked'
       },
       agent: 'Agent:',
       events: 'Events: {count}',
@@ -673,7 +720,11 @@ const messages = {
     header: {
       eyebrow: 'SECURITY DETAIL',
       title: 'Vulnerability Analysis',
-      subtitle: 'Real-time security events and system health metrics'
+      subtitle: 'Real-time security events and system health metrics',
+      openEvents: '{count, plural, one {# open event} other {# open events}}',
+      severity: 'Severity: {severity}',
+      noIssues: 'No open issues',
+      incomplete: 'Checks incomplete'
     },
     tabs: {
       events: 'Security Events',
@@ -682,6 +733,7 @@ const messages = {
       ports: 'Ports'
     },
     sections: {
+      vulnerabilities: 'Vulnerabilities',
       securityEvents: 'Security Events',
       auditLogs: 'Audit Logs',
       packages: 'Packages',
@@ -723,21 +775,35 @@ const messages = {
     },
     liveScan: {
       running: 'Scan running...',
+      phase: {
+        starting: 'Starting',
+        running: 'Running',
+        inventory: 'Packages',
+        integrity: 'Files',
+        config: 'Configuration',
+        finalizing: 'Finishing'
+      },
       eta: 'ETA {seconds}s'
     },
-    scanButton: {
-      disabled: 'Active scan running — please wait for completion.'
+    lastScan: {
+      title: 'Last scan',
+      performed: 'Performed {distance}.',
+      none: 'No scan recorded yet.',
+      nextDue: 'The agent scans every 30 minutes. The next scan is running now or will start shortly.',
+      nextIn: 'The agent scans every 30 minutes. Next scan in {minutes, plural, one {# minute} other {# minutes}}.'
     },
-    cveDialog: {
-      title: 'CVE Mirror',
-      subtitle: 'Latest mirrored CVEs with source links and publish dates.',
-      loading: 'Loading CVEs...',
-      empty: 'No CVEs mirrored yet.',
-      published: 'Published: {date}',
-      searchPlaceholder: 'Search by ID or description',
-      filterSeverity: 'Severity',
-      filterAll: 'All',
-      noResults: 'No CVEs match your filters.'
+    scanErrors: {
+      agent_offline: 'The agent is offline.',
+      machine_key_missing: 'The key of this machine is missing. Please reinstall the agent.',
+      server_starting: 'The server is still starting. Please try again in a moment.',
+      dispatch_failed: 'The request could not be sent to the agent.',
+      forbidden: 'You are not allowed to start this scan.',
+      notFound: 'Machine not found.'
+    },
+    scanButton: {
+      start: 'Start scan now',
+      starting: 'Starting scan...',
+      disabled: 'Active scan running — please wait for completion.'
     },
     buttons: {
       download: 'Download',
@@ -777,106 +843,41 @@ const messages = {
         critical: 'Critical'
       }
     },
-    severity: {
-      critical: 'Critical',
-      high: 'High',
-      medium: 'Medium',
-      low: 'Low'
-    },
     packageStatus: {
       securityUpdate: 'Security Update',
       updateAvailable: 'Update available',
       current: 'Current'
     },
     handbook: {
-      title: 'How Scans Work',
-      subtitle: 'The agent performs the following security checks every 30 minutes',
+      title: 'How scans work',
       sections: {
         fileIntegrity: {
-          title: '1. File Integrity Monitoring',
-          description: 'Monitors the entire filesystem for unexpected changes. Severity is automatically classified by path: system-critical files (e.g. /etc/) are rated HIGH, application files MEDIUM, and log/temp/Docker files LOW.',
-          descriptionWindows: 'Monitors critical system files for unexpected changes. Severity is automatically classified by path: system-critical files (e.g. System32\\config) are rated HIGH, Program Files MEDIUM, and Temp/logs LOW.',
-          files: 'Monitored files:',
-          filesList: [
-            '/etc/passwd',
-            '/etc/shadow',
-            '/etc/sudoers',
-            '/etc/ssh/sshd_config',
-            '/etc/hosts',
-            '/etc/crontab',
-            '/root/.ssh/authorized_keys',
-            '/etc/pam.d/sshd',
-            '/etc/security/access.conf'
-          ]
+          title: '1. File integrity',
+          description: 'Reports changed and new files in the system directories as high. Changes made by package updates are recognized, grouped and reported as low.',
+          descriptionWindows: 'Reports changed and new files: hosts, group policies, scheduled tasks (except those from Microsoft) and the startup folder.',
+          paths: 'Monitored paths'
         },
-        configDrift: {
-          title: '2. Config Drift Detection',
-          description: 'Checks security-relevant configurations against best practices. Drift is classified as "medium" or "critical".',
-          sshConfig: 'SSH Configuration (/etc/ssh/sshd_config):',
-          expectations: [
-            { key: 'PermitRootLogin', value: 'expected: no' },
-            { key: 'PasswordAuthentication', value: 'expected: no' },
-            { key: 'PermitEmptyPasswords', value: 'expected: no' }
-          ]
+        sshConfig: {
+          title: '2. SSH configuration',
+          description: 'The effective configuration (sshd -T) is checked.',
+          descriptionWindows: 'Not available on Windows.'
         },
-        authLogMonitoring: {
-          title: '3. Auth Log Monitoring',
-          description: 'Analyzes authentication logs for suspicious activities such as brute-force attacks or root logins.',
-          descriptionWindows: 'Analyzes Windows Security Event Log for suspicious activities such as brute-force attacks (Event ID 4625) and successful logons (Event ID 4624).',
-          failedLogins: 'Failed logins:',
-          failedAttempts: [
-            { range: '3-9 attempts', severity: 'medium' },
-            { range: '10-49 attempts', severity: 'high' },
-            { range: '50+ attempts', severity: 'critical' }
-          ],
-          rootLogins: 'Root logins:',
-          rootLoginsDetail: 'Each successful root login is reported as a "medium" event.',
-          monitoredFiles: 'Monitored log files:',
-          monitoredSources: 'Monitored event sources',
-          logFiles: [
-            '/var/log/auth.log (Debian/Ubuntu)',
-            '/var/log/secure (RHEL/CentOS)'
-          ]
+        logins: {
+          title: '3. Login monitoring',
+          description: 'Reads the journal of the SSH service, or auth.log instead. Failed attempts of one address within 15 minutes are counted. Logins as root are reported as medium.',
+          descriptionWindows: 'Reads the security event log (events 4625 and 4624). Failed attempts of one address within 15 minutes are counted. Administrator logins are reported as medium.',
+          attemptsMedium: '5 to 9 failed attempts',
+          attemptsHigh: '10 to 49 failed attempts',
+          attemptsCritical: '50 or more failed attempts'
+        },
+        cve: {
+          title: '4. CVE check',
+          description: 'The server compares the source packages with the OSV database (api.osv.dev), daily and whenever packages change.',
+          coverage: 'Debian, Ubuntu, Alpine, Rocky Linux and AlmaLinux are supported. Windows software is not checked.'
         },
         scanInterval: {
-          title: 'Scan Interval',
-          description: 'All security checks are automatically performed by the agent every 30 minutes. The first scan starts shortly after the agent connects.',
-          interval: 'every 30 minutes'
-        },
-        cveSync: {
-          title: '4. CVE Sync & Matching',
-          description: 'The server mirrors CVE/OSV data and matches it against installed packages.',
-          automatic: 'Automatic trigger: every 2 hours after server start (OSV batch query, limited to detected ecosystems).',
-          manual: 'Manual trigger: Security → "Run CVE sync now" starts an immediate mirror.',
-          apiHint: 'API: POST /api/security/cve (status: GET /api/security/cve)'
-        },
-        cveCoverage: {
-          title: '5. CVE Coverage Assurance',
-          description: 'How the agent and server ensure all CVEs are checked across subsystems.',
-          bullets: {
-            serverMirror: 'Server mirrors OSV CVEs daily (Debian, Alpine, npm, PyPI, Maven, NuGet, Go, crates.io, Packagist, RubyGems, OSS-Fuzz).',
-            agentPaths: 'Agent sends installed packages and optional scan paths (directories checked for vulnerable binaries/packages).',
-            serverMatching: 'Server performs CVE matching centrally using mirrored data and ecosystem-aware version logic.',
-            operatorChecks: 'Operators can view “Directories scanned for CVEs” in the scan report and rerun CVE sync via POST /api/security/cve.'
-          }
-        },
-        severityClassification: {
-          title: '6. Severity Classification',
-          description: 'File integrity events are automatically classified by path to reduce noise and prioritize critical changes.',
-          descriptionWindows: 'File integrity events are automatically classified by path to reduce noise and prioritize critical changes on Windows systems.',
-          high: 'HIGH — System-critical paths',
-          highPaths: '/etc/, /root/.ssh/, /usr/bin/, /usr/sbin/, /sbin/, /bin/, /boot/, /lib/',
-          highPathsWindows: 'System32\\config\\, System32\\drivers\\etc\\, GroupPolicy\\, Windows\\System32\\',
-          medium: 'MEDIUM — Application paths',
-          mediumPaths: '/opt/, /srv/, /var/www/, /home/*/bin/, and other application directories',
-          mediumPathsWindows: 'Program Files\\, Program Files (x86)\\, ProgramData\\, Users\\*\\AppData\\',
-          low: 'LOW — Logs & temporary files',
-          lowPaths: '*.log, /var/log/, /tmp/, /var/cache/, Docker overlay layers, PM2 logs, letsencrypt logs',
-          lowPathsWindows: '*.log, Windows\\Temp\\, Users\\*\\AppData\\Local\\Temp\\, Windows\\Logs\\',
-          ignored: 'IGNORED — Completely filtered',
-          ignoredPaths: 'PostgreSQL (pg_wal/, pg_xact/, base/), MySQL (*.ibd, ib_logfile*), Redis (/var/lib/redis/), Next.js (/.next/static/, /.next/cache/), Node.js (node_modules/.cache/, .npm/, .yarn/), Docker (/var/lib/docker/containers/), Package caches (/var/lib/apt/, /var/lib/dpkg/, /var/cache/apt/), PM2 logs, *.log files',
-          ignoredPathsWindows: 'Windows\\WinSxS\\, Windows\\SoftwareDistribution\\, $Recycle.Bin\\, System Volume Information\\, Next.js (.next\\static\\, .next\\cache\\), Node.js (node_modules\\.cache\\, .npm\\, .yarn\\), *.log files',
-          filterNote: 'The default view hides LOW events. Use the filter buttons to show all events if needed.'
+          title: 'Scan interval',
+          description: 'The agent scans every 30 minutes, for the first time shortly after connecting. Logins are watched continuously.'
         }
       }
     },
@@ -896,6 +897,7 @@ const messages = {
       }
     },
     tooltips: {
+      vulnerabilities: 'Installed packages with known CVEs.',
       fileIntegrity: 'Monitors critical system files on the machine',
       configDrift: 'Verifies security configurations are as expected',
       authMonitoring: 'Tracks suspicious authentication attempts',
@@ -908,6 +910,7 @@ const messages = {
       }
     },
     toasts: {
+      scanRunFailed: 'Scan failed.',
       scanStarted: 'Scan started! Packages will be updated shortly.',
       scanCompleted: 'Scan completed. Security data is being updated.',
       scanFailed: 'Scan could not be started.',

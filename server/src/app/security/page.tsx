@@ -3,26 +3,52 @@
 import { useEffect, useState, useCallback, useMemo, useRef } from 'react'
 import Link from 'next/link'
 import { useTranslations, useLocale } from 'next-intl'
-import { ShieldAlert, ShieldCheck, ShieldHalf, Server, Clock, Info } from 'lucide-react'
+import { Shield, ShieldAlert, ShieldCheck, ShieldHalf, Server, Clock, Info } from 'lucide-react'
 import { type Locale } from 'date-fns'
 import { de, enUS } from 'date-fns/locale'
 import AppShell from '@/components/AppShell'
 import StatusBadge from '@/components/StatusBadge'
 import AddAgentModal from '@/components/AddAgentModal'
+import { countFailedChecks } from '@/components/SecurityChecks'
+import { getVulnerabilityLink, SeverityPill } from '@/components/VulnerablePackages'
+import type { SecurityCheck, SecurityStatus } from '@/lib/security-checks'
 import { formatDistanceToNow } from 'date-fns'
 
 type OverviewItem = {
   machineId: string
   hostname: string
   agentStatus: string
-  securityStatus: 'good' | 'warn' | 'critical'
+  securityStatus: SecurityStatus
   openEvents: number
   highestSeverity: string
   lastScanAt: string | null
   summary: any
   securityUpdates?: number
-  vulnerabilities?: { critical: number; high: number; medium: number; low: number; total: number }
+  vulnerabilities: { critical: number; high: number; medium: number; low: number; unknown: number; total: number; unfixed: number }
+  checks: SecurityCheck[]
 }
+
+type CveState = {
+  status: 'syncing' | 'error' | 'idle'
+  progress: { done: number; total: number } | null
+  lastSync: string | null
+  error: string | null
+  totalCves: number | null
+}
+
+type CveItem = {
+  id: string
+  severity: string
+  score: number | null
+  publishedAt: string | null
+  description: string | null
+  machines: number
+  fixable: boolean
+}
+
+const SEVERITIES = ['critical', 'high', 'medium', 'low', 'unknown'] as const
+const SYNC_POLL_MS = 3000
+const CVE_STATE_POLL_MS = 60000
 
 export default function SecurityOverviewPage() {
   const t = useTranslations('security')
@@ -31,20 +57,21 @@ export default function SecurityOverviewPage() {
   const [items, setItems] = useState<OverviewItem[]>([])
   const [loading, setLoading] = useState(true)
   const [showAddModal, setShowAddModal] = useState(false)
-  const [cveState, setCveState] = useState<{ status: string; lastSync: string | null; error?: string | null; mode?: string; ecosystems?: string[]; totalCves?: number | null }>({ status: 'idle', lastSync: null })
+  const [cveState, setCveState] = useState<CveState>({ status: 'idle', progress: null, lastSync: null, error: null, totalCves: null })
   const [syncing, setSyncing] = useState(false)
   const [syncMessage, setSyncMessage] = useState<string | null>(null)
   const [cveDialogOpen, setCveDialogOpen] = useState(false)
   const [cveInfoDialogOpen, setCveInfoDialogOpen] = useState(false)
-  const [cveList, setCveList] = useState<any[]>([])
+  const [cveList, setCveList] = useState<CveItem[]>([])
   const [cveListLoading, setCveListLoading] = useState(false)
   const [cveSearch, setCveSearch] = useState('')
-  const [cveSeverityFilter, setCveSeverityFilter] = useState<'all' | 'critical' | 'high' | 'medium' | 'low'>('all')
+  const [cveSeverityFilter, setCveSeverityFilter] = useState<'all' | (typeof SEVERITIES)[number]>('all')
   const [cveNextCursor, setCveNextCursor] = useState<string | null>(null)
   const [cveLoadingMore, setCveLoadingMore] = useState(false)
   // Bumped on every filter change; responses of older requests are discarded
   const cveRequestRef = useRef(0)
   const overviewBusyRef = useRef(false)
+  const wasSyncingRef = useRef(false)
 
   const loadData = async () => {
     if (overviewBusyRef.current) return
@@ -62,20 +89,23 @@ export default function SecurityOverviewPage() {
     }
   }
 
+  const applyCveState = (data: Partial<CveState>) => {
+    setCveState({
+      status: data.status ?? 'idle',
+      progress: data.progress ?? null,
+      lastSync: data.lastSync ?? null,
+      error: data.error ?? null,
+      totalCves: data.totalCves ?? null
+    })
+  }
+
   const loadCveState = async () => {
     try {
       const res = await fetch('/api/security/cve', { cache: 'no-store' })
-      const data = await res.json()
-      setCveState({
-        status: data.status ?? 'idle',
-        lastSync: data.lastSync ?? null,
-        error: data.error ?? null,
-        mode: data.mode ?? 'full',
-        ecosystems: data.ecosystems ?? [],
-        totalCves: data.totalCves ?? null
-      })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      applyCveState(await res.json())
     } catch (error) {
-      console.error('Failed to fetch CVE mirror state', error)
+      console.error('Failed to fetch the state of the CVE check', error)
     }
   }
 
@@ -84,15 +114,13 @@ export default function SecurityOverviewPage() {
     setSyncMessage(null)
     try {
       const res = await fetch('/api/security/cve', { method: 'POST' })
+      if (res.status === 403) {
+        setSyncMessage(t('cveSync.status.forbidden'))
+        return
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data = await res.json()
-      setCveState({
-        status: data.status ?? 'idle',
-        lastSync: data.lastSync ?? null,
-        error: data.error ?? null,
-        mode: data.mode ?? 'full',
-        ecosystems: data.ecosystems ?? [],
-        totalCves: data.totalCves ?? null
-      })
+      applyCveState(data.accepted ? { ...data, status: 'syncing' } : data)
       setSyncMessage(data.accepted ? t('cveSync.status.started') : t('cveSync.status.alreadyRunning'))
     } catch (error) {
       console.error('Failed to trigger CVE sync', error)
@@ -159,15 +187,12 @@ export default function SecurityOverviewPage() {
     
     // Only poll when tab is visible
     let interval: NodeJS.Timeout | null = null
-    let cveInterval: NodeJS.Timeout | null = null
     
     const startPolling = () => {
       interval = setInterval(loadData, 30000)
-      cveInterval = setInterval(loadCveState, 60000)
     }
     const stopPolling = () => {
       if (interval) clearInterval(interval)
-      if (cveInterval) clearInterval(cveInterval)
     }
     
     const handleVisibility = () => {
@@ -187,6 +212,33 @@ export default function SecurityOverviewPage() {
       document.removeEventListener('visibilitychange', handleVisibility)
     }
   }, [])
+
+  // Faster while a check is running, to show its progress
+  useEffect(() => {
+    const interval = setInterval(
+      () => { if (!document.hidden) loadCveState() },
+      cveState.status === 'syncing' ? SYNC_POLL_MS : CVE_STATE_POLL_MS
+    )
+    return () => clearInterval(interval)
+  }, [cveState.status])
+
+  useEffect(() => {
+    if (cveState.status === 'syncing') {
+      wasSyncingRef.current = true
+    } else if (wasSyncingRef.current) {
+      wasSyncingRef.current = false
+      setSyncMessage(null)
+      loadData()
+    }
+  }, [cveState.status])
+
+  // Green only if really everything was checked
+  const allChecked = items.every((m) => countFailedChecks(m.checks) === 0)
+  const stableCount = items.filter((m) => m.securityStatus === 'good').length
+  const openCount = items.filter((m) => m.securityStatus === 'warn' || m.securityStatus === 'critical').length
+  const uncheckedCount = items.filter((m) => m.securityStatus === 'unknown').length
+  const totalCritical = items.reduce((sum, m) => sum + m.vulnerabilities.critical, 0)
+  const totalHigh = items.reduce((sum, m) => sum + m.vulnerabilities.high, 0)
 
   return (
     <AppShell
@@ -211,36 +263,35 @@ export default function SecurityOverviewPage() {
             />
             <StatusBadge
               icon={<ShieldCheck className="h-4 w-4" />}
-              label={t('badges.stable', { count: items.filter((m) => m.securityStatus === 'good').length })}
-              tone="good"
+              label={t('badges.stable', { count: stableCount })}
+              tone={allChecked ? 'good' : 'info'}
             />
             <StatusBadge
               icon={<ShieldAlert className="h-4 w-4" />}
-              label={t('badges.open', { count: items.filter((m) => m.securityStatus !== 'good').length })}
+              label={t('badges.open', { count: openCount })}
               tone="warn"
             />
-            {(() => {
-              const totalCritical = items.reduce((s, m) => s + (m.vulnerabilities?.critical || 0), 0)
-              const totalHigh = items.reduce((s, m) => s + (m.vulnerabilities?.high || 0), 0)
-              return (
-                <>
-                  {totalCritical > 0 && (
-                    <StatusBadge
-                      icon={<ShieldAlert className="h-4 w-4" />}
-                      label={`${totalCritical} Critical`}
-                      tone="critical"
-                    />
-                  )}
-                  {totalHigh > 0 && (
-                    <StatusBadge
-                      icon={<ShieldAlert className="h-4 w-4" />}
-                      label={`${totalHigh} High`}
-                      tone="warn"
-                    />
-                  )}
-                </>
-              )
-            })()}
+            {uncheckedCount > 0 && (
+              <StatusBadge
+                icon={<Shield className="h-4 w-4" />}
+                label={t('badges.unchecked', { count: uncheckedCount })}
+                tone="info"
+              />
+            )}
+            {totalCritical > 0 && (
+              <StatusBadge
+                icon={<ShieldAlert className="h-4 w-4" />}
+                label={`${totalCritical} ${t('severity.critical')}`}
+                tone="critical"
+              />
+            )}
+            {totalHigh > 0 && (
+              <StatusBadge
+                icon={<ShieldAlert className="h-4 w-4" />}
+                label={`${totalHigh} ${t('severity.high')}`}
+                tone="warn"
+              />
+            )}
           </div>
         </div>
 
@@ -309,11 +360,18 @@ export default function SecurityOverviewPage() {
               <div className="space-y-3">
                 <div className="rounded-lg border border-slate-800 bg-slate-900/40 px-4 py-3 space-y-2">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Status</span>
+                    <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider">{t('cveSync.lastSync')}</span>
                     <span className="text-xs text-slate-300">
                       {cveState.lastSync ? formatDistanceToNow(new Date(cveState.lastSync), { addSuffix: true, locale: dateLocale }) : t('cveSync.stateUnknown')}
                     </span>
                   </div>
+                  {cveState.status === 'syncing' && (
+                    <div className="text-xs text-slate-300">
+                      {cveState.progress
+                        ? t('cveSync.progress', { done: cveState.progress.done, total: cveState.progress.total })
+                        : t('cveSync.running')}
+                    </div>
+                  )}
                   {cveState.error && (
                     <div className="text-xs text-rose-300 flex items-center gap-1">
                       <span className="h-1.5 w-1.5 rounded-full bg-rose-400"></span>
@@ -329,14 +387,6 @@ export default function SecurityOverviewPage() {
                 </div>
 
                 <div className="flex items-center gap-3 text-xs">
-                  <div className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-800 bg-slate-900/40">
-                    <span className="text-slate-400">Mode:</span>
-                    <span className="text-slate-200 font-medium">{cveState.mode === 'scoped' ? 'Scoped' : 'Full'}</span>
-                  </div>
-                  <div className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-800 bg-slate-900/40">
-                    <span className="text-slate-400">Ecosystems:</span>
-                    <span className="text-cyan-300 font-semibold">{cveState.ecosystems?.length ?? 0}</span>
-                  </div>
                   <div className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-800 bg-slate-900/40">
                     <span className="text-slate-400">CVEs:</span>
                     <span className="text-cyan-300 font-semibold">{cveState.totalCves ?? '—'}</span>
@@ -392,32 +442,27 @@ export default function SecurityOverviewPage() {
                 <div className="rounded-lg border border-slate-800 bg-[#0C121A]/70 p-4 space-y-2">
                   <div>
                     <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider">{t('cveInfoDialog.source.api.label')}</p>
-                    <a 
-                      href="https://api.osv.dev/v1/querybatch" 
-                      target="_blank" 
+                    <a
+                      href="https://api.osv.dev"
+                      target="_blank"
                       rel="noopener noreferrer"
                       className="text-sm text-cyan-300 hover:text-cyan-100 font-mono break-all"
                     >
-                      https://api.osv.dev/v1/querybatch
+                      https://api.osv.dev
                     </a>
-                  </div>
-                  <div>
-                    <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider">{t('cveInfoDialog.source.storage.label')}</p>
-                    <code className="text-xs text-slate-300 font-mono break-all block mt-1">
-                      gs://osv-vulnerabilities
-                    </code>
                   </div>
                 </div>
 
                 <div>
                   <h3 className="text-sm font-semibold text-cyan-200 mb-2">{t('cveInfoDialog.ecosystems.title')}</h3>
                   <div className="flex flex-wrap gap-1.5">
-                    {['Debian', 'Alpine', 'npm', 'PyPI', 'Maven', 'NuGet', 'Go', 'crates.io', 'Packagist', 'RubyGems', 'Homebrew', 'OSS-Fuzz'].map((eco) => (
+                    {['Debian', 'Ubuntu', 'Alpine', 'Rocky Linux', 'AlmaLinux'].map((eco) => (
                       <span key={eco} className="px-2 py-1 rounded-md border border-slate-700 bg-slate-800/60 text-xs text-slate-300">
                         {eco}
                       </span>
                     ))}
                   </div>
+                  <p className="text-xs text-slate-400 mt-2">{t('cveInfoDialog.ecosystems.windows')}</p>
                 </div>
 
                 <div>
@@ -469,14 +514,13 @@ export default function SecurityOverviewPage() {
                     <label className="text-xs text-slate-400">{t('cveDialog.filterSeverity')}</label>
                     <select
                       value={cveSeverityFilter}
-                      onChange={(e) => setCveSeverityFilter(e.target.value as any)}
+                      onChange={(e) => setCveSeverityFilter(e.target.value as typeof cveSeverityFilter)}
                       className="rounded-lg border border-slate-700 bg-slate-900/70 px-3 py-2 text-sm text-slate-100 focus:border-cyan-500 focus:outline-none"
                     >
                       <option value="all">{t('cveDialog.filterAll')}</option>
-                      <option value="critical">{t('severity.critical')}</option>
-                      <option value="high">{t('severity.high')}</option>
-                      <option value="medium">{t('severity.medium')}</option>
-                      <option value="low">{t('severity.low')}</option>
+                      {SEVERITIES.map((level) => (
+                        <option key={level} value={level}>{t(`severity.${level}`)}</option>
+                      ))}
                     </select>
                   </div>
                 </div>
@@ -491,21 +535,14 @@ export default function SecurityOverviewPage() {
                   <div key={item.id} className="rounded-lg border border-slate-800 bg-[#0C121A]/70 p-3">
                     <div className="flex items-center justify-between gap-3">
                       <a
-                        href={getCveLink(item.id)}
+                        href={getVulnerabilityLink(item.id)}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="text-sm font-semibold text-cyan-200 hover:text-cyan-50"
                       >
                         {item.id}
                       </a>
-                      <span className={`text-[11px] uppercase tracking-[0.2em] px-2 py-1 rounded-full border ${
-                        item.severity?.toLowerCase() === 'critical' ? 'border-rose-500/60 text-rose-200 bg-rose-500/10' :
-                        item.severity?.toLowerCase() === 'high' ? 'border-amber-500/60 text-amber-200 bg-amber-500/10' :
-                        item.severity?.toLowerCase() === 'medium' ? 'border-yellow-500/60 text-yellow-200 bg-yellow-500/10' :
-                        'border-slate-700 text-slate-200 bg-slate-800/60'
-                      }`}>
-                        {item.severity || 'unknown'}
-                      </span>
+                      <SeverityPill severity={item.severity} />
                     </div>
                     <div className="text-xs text-slate-300 flex flex-wrap items-center gap-2 mt-1">
                       {item.score != null && (
@@ -518,6 +555,12 @@ export default function SecurityOverviewPage() {
                           {new Date(item.publishedAt).toLocaleString()}
                         </span>
                       )}
+                      <span className="ml-auto text-slate-400">
+                        {t('cveDialog.machines')} <span className="text-slate-200">{item.machines}</span>
+                      </span>
+                      <span className="text-slate-400">
+                        {t('cveDialog.fixable')} <span className={item.fixable ? 'text-emerald-300' : 'text-slate-200'}>{item.fixable ? t('cveDialog.yes') : t('cveDialog.no')}</span>
+                      </span>
                     </div>
                     {item.description && (
                       <p className="text-xs text-slate-400 mt-2 leading-relaxed line-clamp-3">
@@ -533,7 +576,7 @@ export default function SecurityOverviewPage() {
                     disabled={cveLoadingMore}
                     className="w-full rounded-lg border border-slate-700 bg-[#0d141d] px-4 py-2 text-sm font-medium text-slate-200 hover:border-cyan-500/60 hover:bg-slate-800/50 transition-colors disabled:opacity-60"
                   >
-                    {locale === 'de' ? 'Mehr laden' : 'Load more'}
+                    {t('cveDialog.loadMore')}
                   </button>
                 )}
               </div>
@@ -545,19 +588,15 @@ export default function SecurityOverviewPage() {
   )
 }
 
-function getCveLink(id: string) {
-  if (!id) return '#'
-  return id.toUpperCase().startsWith('CVE-')
-    ? `https://nvd.nist.gov/vuln/detail/${id}`
-    : `https://osv.dev/vulnerability/${id}`
-}
-
 function SecurityCard({ item, t, dateLocale }: { item: OverviewItem; t: ReturnType<typeof useTranslations>; dateLocale: Locale }) {
   const tDetail = useTranslations('securityDetail')
-  const statusTone =
-    item.securityStatus === 'good' ? 'good' : item.securityStatus === 'warn' ? 'warn' : 'critical'
-  const StatusIcon =
-    item.securityStatus === 'good' ? ShieldCheck : item.securityStatus === 'warn' ? ShieldHalf : ShieldAlert
+  const tChecks = useTranslations('securityChecks')
+  const StatusIcon = { good: ShieldCheck, warn: ShieldHalf, critical: ShieldAlert, unknown: Shield }[item.securityStatus]
+  const failedCount = countFailedChecks(item.checks)
+  const failedNames = item.checks
+    .filter((check) => check.status !== 'ok')
+    .map((check) => tChecks(`names.${check.id}`))
+    .join(', ')
   
   // Force re-render every 10 seconds to update relative timestamps
   const [, setTick] = useState(0)
@@ -600,11 +639,13 @@ function SecurityCard({ item, t, dateLocale }: { item: OverviewItem; t: ReturnTy
       <div className="flex items-center gap-3 text-sm">
         <span
           className={`px-2.5 py-1 rounded-full border text-xs uppercase tracking-[0.16em] ${
-            statusTone === 'good'
+            item.securityStatus === 'good'
               ? 'border-emerald-500/50 text-emerald-200 bg-emerald-500/10'
-              : statusTone === 'warn'
+              : item.securityStatus === 'warn'
                 ? 'border-amber-400/50 text-amber-200 bg-amber-500/10'
-                : 'border-rose-500/50 text-rose-200 bg-rose-500/10'
+                : item.securityStatus === 'critical'
+                  ? 'border-rose-500/50 text-rose-200 bg-rose-500/10'
+                  : 'border-slate-600 text-slate-300 bg-slate-800/60'
           }`}
         >
           {t(`cards.status.${item.securityStatus}`)}
@@ -621,29 +662,40 @@ function SecurityCard({ item, t, dateLocale }: { item: OverviewItem; t: ReturnTy
           <span>{t('cards.noScan')}</span>
         )}
       </div>
+      {failedCount > 0 && (
+        <div className="text-xs text-slate-400">
+          <span title={failedNames}>{tChecks('inactive', { count: failedCount })}</span>
+          <span className="sr-only">: {failedNames}</span>
+        </div>
+      )}
       {/* Vulnerability Severity Badges */}
-      {item.vulnerabilities && item.vulnerabilities.total > 0 && (
+      {item.vulnerabilities.total > 0 && (
         <div className="flex flex-wrap items-center gap-1.5 pt-1">
           {item.vulnerabilities.critical > 0 && (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-rose-500 bg-rose-500/20 text-rose-200 text-[11px] font-semibold">
               <ShieldAlert className="h-3 w-3" />
-              {item.vulnerabilities.critical} Critical
+              {item.vulnerabilities.critical} {t('severity.critical')}
             </span>
           )}
           {item.vulnerabilities.high > 0 && (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-orange-500 bg-orange-500/20 text-orange-200 text-[11px] font-semibold">
               <ShieldAlert className="h-3 w-3" />
-              {item.vulnerabilities.high} High
+              {item.vulnerabilities.high} {t('severity.high')}
             </span>
           )}
           {item.vulnerabilities.medium > 0 && (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-amber-500 bg-amber-500/20 text-amber-200 text-[11px] font-semibold">
-              {item.vulnerabilities.medium} Medium
+              {item.vulnerabilities.medium} {t('severity.medium')}
             </span>
           )}
           {item.vulnerabilities.low > 0 && (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-slate-600 bg-slate-700/30 text-slate-300 text-[11px] font-semibold">
-              {item.vulnerabilities.low} Low
+              {item.vulnerabilities.low} {t('severity.low')}
+            </span>
+          )}
+          {item.vulnerabilities.unknown > 0 && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-slate-600 bg-slate-700/30 text-slate-300 text-[11px] font-semibold">
+              {item.vulnerabilities.unknown} {t('severity.unknown')}
             </span>
           )}
         </div>

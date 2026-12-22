@@ -20,12 +20,13 @@ import {
   X,
   RefreshCw,
   CheckCircle2,
-  Filter,
-  AlertTriangle
+  Filter
 } from 'lucide-react'
 import AppShell from '@/components/AppShell'
 import StatusBadge from '@/components/StatusBadge'
 import AddAgentModal from '@/components/AddAgentModal'
+import SecurityChecks, { countFailedChecks, vulnerabilityReasonKey, type SecuritySummary } from '@/components/SecurityChecks'
+import VulnerablePackages, { SeverityPill } from '@/components/VulnerablePackages'
 import { formatDistanceToNow } from 'date-fns'
 import { de, enUS } from 'date-fns/locale'
 import type { Locale } from 'date-fns'
@@ -63,15 +64,12 @@ type PackageCounts = {
   securityUpdates: number
 }
 
-type VulnerabilityState = {
-  items: VulnerabilityRow[]
-  nextCursor: string | null
-  total: number
-  counts: { critical: number; high: number; medium: number; low: number }
-}
-
 const PACKAGE_PAGE_SIZE = 100
 const LIVE_RELOAD_INTERVAL_MS = 2000
+const SCAN_TIMEOUT_MS = 30000
+const SCAN_PHASES = ['starting', 'running', 'inventory', 'integrity', 'config', 'finalizing']
+const SCAN_ERRORS = ['agent_offline', 'machine_key_missing', 'server_starting', 'dispatch_failed']
+const SEVERITY_ORDER = ['critical', 'high', 'medium', 'low', 'unknown'] as const
 
 function groupKey(type: string, severity: string, messagePrefix: string) {
   return `${type}::${severity}::${messagePrefix}`
@@ -109,17 +107,6 @@ type PortEntry = {
   lastSeen: string
 }
 
-type VulnerabilityRow = {
-  id: string
-  cveId: string
-  severity: string
-  description?: string | null
-  packageName: string
-  packageVersion: string
-  score?: number | null
-  createdAt: string
-}
-
 function parseScanSummary(summary: any) {
   if (!summary) return null
   if (typeof summary === 'string') {
@@ -132,59 +119,43 @@ function parseScanSummary(summary: any) {
   return summary
 }
 
-// Handbook data - OS-aware content
+// What the handbook lists, matching what the agent really watches
 function getHandbookData(isWindows: boolean) {
+  const loginThresholds = [
+    { key: 'attemptsMedium', severity: 'medium' },
+    { key: 'attemptsHigh', severity: 'high' },
+    { key: 'attemptsCritical', severity: 'critical' }
+  ]
   if (isWindows) {
     return {
-      fileIntegrity: [
-        'C:\\Windows\\System32\\config\\SAM',
-        'C:\\Windows\\System32\\config\\SECURITY',
-        'C:\\Windows\\System32\\config\\SYSTEM',
-        'C:\\Windows\\System32\\config\\SOFTWARE',
-        'C:\\Windows\\System32\\drivers\\etc\\hosts',
-        'C:\\Windows\\System32\\drivers\\etc\\lmhosts.sam',
-        'C:\\Windows\\System32\\GroupPolicy\\Machine\\Registry.pol'
+      integrityPaths: [
+        'C:\\Windows\\System32\\drivers\\etc (hosts)',
+        'C:\\Windows\\System32\\GroupPolicy',
+        'C:\\Windows\\System32\\Tasks',
+        'C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\StartUp'
       ],
-      configDrift: [] as { key: string; value: string }[], // not yet implemented for Windows
-      failedAttempts: [
-        { range: '3-9 attempts', severity: 'medium' },
-        { range: '10-49 attempts', severity: 'high' },
-        { range: '50+ attempts', severity: 'critical' }
-      ],
-      logFiles: [
-        'Windows Security Event Log (Event ID 4625 — Failed Logon)',
-        'Windows Security Event Log (Event ID 4624 — Successful Logon)'
-      ],
-      cveCoverageBullets: ['serverMirror', 'agentPaths', 'serverMatching', 'operatorChecks'] as const
+      sshRules: [] as { setting: string; severity: string }[],
+      loginThresholds
     }
   }
   return {
-    fileIntegrity: [
-      '/etc/passwd',
-      '/etc/shadow',
-      '/etc/sudoers',
-      '/etc/ssh/sshd_config',
-      '/etc/hosts',
-      '/etc/crontab',
-      '/root/.ssh/authorized_keys',
-      '/etc/pam.d/sshd',
-      '/etc/security/access.conf'
+    integrityPaths: [
+      '/etc',
+      '/usr/bin',
+      '/usr/sbin',
+      '/usr/local/bin',
+      '/usr/local/sbin',
+      '/boot',
+      '/usr/lib/systemd/system',
+      '/root/.ssh/authorized_keys'
     ],
-    configDrift: [
-      { key: 'PermitRootLogin', value: 'expected: no' },
-      { key: 'PasswordAuthentication', value: 'expected: no' },
-      { key: 'PermitEmptyPasswords', value: 'expected: no' }
+    sshRules: [
+      { setting: 'PermitRootLogin yes', severity: 'critical' },
+      { setting: 'PermitRootLogin prohibit-password', severity: 'low' },
+      { setting: 'PasswordAuthentication yes', severity: 'medium' },
+      { setting: 'PermitEmptyPasswords yes', severity: 'critical' }
     ],
-    failedAttempts: [
-      { range: '3-9 attempts', severity: 'medium' },
-      { range: '10-49 attempts', severity: 'high' },
-      { range: '50+ attempts', severity: 'critical' }
-    ],
-    logFiles: [
-      '/var/log/auth.log (Debian/Ubuntu)',
-      '/var/log/secure (RHEL/CentOS)'
-    ],
-    cveCoverageBullets: ['serverMirror', 'agentPaths', 'serverMatching', 'operatorChecks'] as const
+    loginThresholds
   }
 }
 
@@ -204,13 +175,17 @@ export default function VMSecurityDetailPage() {
   const params = useParams()
   const machineId = params?.id as string
   const t = useTranslations('securityDetail')
+  const tSeverity = useTranslations('severity')
+  const tChecks = useTranslations('securityChecks')
   const locale = useLocale()
   const dateLocale = locale === 'de' ? de : enUS
   const [loading, setLoading] = useState(true)
   const [packageLoading, setPackageLoading] = useState(true)
   const [groups, setGroups] = useState<EventGroup[]>([])
   const [groupEntries, setGroupEntries] = useState<Record<string, GroupEntry>>({})
-  const [summaryHighest, setSummaryHighest] = useState<string | null>(null)
+  const [summary, setSummary] = useState<SecuritySummary | null>(null)
+  // Bumped when the CVE lists have to be loaded again
+  const [vulnerabilityVersion, setVulnerabilityVersion] = useState(0)
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([])
   const [packages, setPackages] = useState<PackageRow[]>([])
   const [packageQuery, setPackageQuery] = useState('')
@@ -219,13 +194,6 @@ export default function VMSecurityDetailPage() {
   const [packagesLoadingMore, setPackagesLoadingMore] = useState(false)
   const [ports, setPorts] = useState<PortEntry[]>([])
   const [portsExpanded, setPortsExpanded] = useState(false)
-  const [vulnerabilities, setVulnerabilities] = useState<VulnerabilityState>({
-    items: [],
-    nextCursor: null,
-    total: 0,
-    counts: { critical: 0, high: 0, medium: 0, low: 0 }
-  })
-  const [vulnerabilitiesLoadingMore, setVulnerabilitiesLoadingMore] = useState(false)
   const [vulnerabilitiesExpanded, setVulnerabilitiesExpanded] = useState(true)
   const [scanProgress, setScanProgress] = useState<{ progress: number; phase: string; etaSeconds: number | null; startedAt: string | null } | null>(null)
   const [scanReportExpanded, setScanReportExpanded] = useState(false)
@@ -245,7 +213,7 @@ export default function VMSecurityDetailPage() {
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set())
   const [expandedAllGroups, setExpandedAllGroups] = useState<Set<string>>(new Set())
   // Sequence numbers so that late responses never overwrite newer ones
-  const requestSeq = useRef({ security: 0, groups: 0, events: 0, summary: 0, vulnerabilities: 0, packages: 0 })
+  const requestSeq = useRef({ security: 0, groups: 0, events: 0, summary: 0, packages: 0 })
   const packageQueryRef = useRef('')
   const packagePageRef = useRef(1)
   const liveReloadTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -296,6 +264,16 @@ export default function VMSecurityDetailPage() {
     setToasts((prev) => prev.filter((t) => t.id !== id))
   }, [])
 
+  // A scan that was started but never reports progress must not spin forever
+  useEffect(() => {
+    if (!scanTriggering || scanProgress) return
+    const timer = setTimeout(() => {
+      pushToast(t('toasts.scanTimeout'), 'info')
+      setScanTriggering(false)
+    }, SCAN_TIMEOUT_MS)
+    return () => clearTimeout(timer)
+  }, [scanTriggering, scanProgress, pushToast, t])
+
   const loadSecurity = useCallback(async () => {
     const seq = ++requestSeq.current.security
     try {
@@ -310,7 +288,7 @@ export default function VMSecurityDetailPage() {
         hostname: data.machine?.hostname,
         osInfo: data.machine?.osInfo || null
       })
-      if (data.scanProgress) {
+      if (data.scanProgress && data.scanProgress.phase !== 'failed') {
         setScanProgress({
           progress: data.scanProgress.progress ?? 0,
           phase: data.scanProgress.phase ?? 'running',
@@ -389,30 +367,10 @@ export default function VMSecurityDetailPage() {
     try {
       const data = await fetchJson(`/api/vms/${machineId}/security/summary`)
       if (seq !== requestSeq.current.summary) return
-      setSummaryHighest(data.highestSeverity ?? null)
+      setSummary(data)
       setMeta((prev) => ({ ...prev, openEvents: data.openEvents || 0 }))
     } catch (error) {
       console.error('Failed to fetch security summary', error)
-    }
-  }, [machineId])
-
-  const loadVulnerabilities = useCallback(async (cursor?: string) => {
-    const seq = ++requestSeq.current.vulnerabilities
-    setVulnerabilitiesLoadingMore(Boolean(cursor))
-    try {
-      const query = cursor ? `?${new URLSearchParams({ cursor })}` : ''
-      const data = await fetchJson(`/api/vms/${machineId}/vulnerabilities${query}`)
-      if (seq !== requestSeq.current.vulnerabilities) return
-      setVulnerabilities((prev) => ({
-        items: cursor ? [...prev.items, ...data.vulnerabilities] : data.vulnerabilities,
-        nextCursor: data.nextCursor,
-        total: data.total,
-        counts: data.counts
-      }))
-    } catch (error) {
-      console.error('Failed to fetch vulnerabilities', error)
-    } finally {
-      if (seq === requestSeq.current.vulnerabilities) setVulnerabilitiesLoadingMore(false)
     }
   }, [machineId])
 
@@ -466,10 +424,9 @@ export default function VMSecurityDetailPage() {
       loadSecurity().finally(() => setLoading(false)),
       loadGroups(),
       loadSummary(),
-      loadVulnerabilities(),
       loadPackages(1)
     ])
-  }, [machineId, discardGroupEvents, loadSecurity, loadGroups, loadSummary, loadVulnerabilities, loadPackages])
+  }, [machineId, discardGroupEvents, loadSecurity, loadGroups, loadSummary, loadPackages])
 
   // Bundles bursts of live events into at most one reload per interval
   const scheduleLiveReload = useCallback(() => {
@@ -545,10 +502,24 @@ export default function VMSecurityDetailPage() {
               setScanFallbackStart(null)
               pushToast(t('toasts.scanCompleted'), 'success')
               refreshAllData()
+              setVulnerabilityVersion(v => v + 1)
               setScanTriggering(false) // Stop animation when scan is complete
             }
 
+            if (data.type === 'vulnerabilities_updated' && data.machineId === machineId) {
+              loadSummary()
+              setVulnerabilityVersion(v => v + 1)
+            }
+
             if (data.type === 'scan_progress' && data.machineId === machineId && data.progress) {
+              if (data.progress.phase === 'failed') {
+                setScanProgress(null)
+                setScanFallbackStart(null)
+                setScanTriggering(false)
+                pushToast(t('toasts.scanRunFailed'), 'error')
+                loadSummary()
+                return
+              }
               setScanProgress({
                 progress: data.progress.progress ?? 0,
                 phase: data.progress.phase ?? 'running',
@@ -582,7 +553,7 @@ export default function VMSecurityDetailPage() {
         ws.close()
       }
     }
-  }, [machineId, refreshAllData, scheduleLiveReload, pushToast, t])
+  }, [machineId, refreshAllData, loadSummary, scheduleLiveReload, pushToast, t])
 
   useEffect(() => {
     if (!machineId) return
@@ -590,16 +561,15 @@ export default function VMSecurityDetailPage() {
   }, [machineId, refreshAllData])
 
   const highestSeverity = useMemo(() => {
-    const order = ['info', 'low', 'medium', 'high', 'critical']
-    // Low-severity events must not influence the severity badge.
-    let current = summaryHighest && summaryHighest !== 'low' && order.includes(summaryHighest) ? summaryHighest : 'info'
-    for (const severity of ['low', 'medium', 'high', 'critical'] as const) {
-      if (vulnerabilities.counts[severity] > 0 && order.indexOf(severity) > order.indexOf(current)) {
-        current = severity
-      }
-    }
-    return current
-  }, [summaryHighest, vulnerabilities.counts])
+    if (!summary) return null
+    return SEVERITY_ORDER.find(
+      (level) => summary.highestSeverity === level || summary.vulnerabilities[level] > 0
+    ) ?? null
+  }, [summary])
+
+  const allChecked = summary !== null && countFailedChecks(summary.checks) === 0
+  const vulnerabilityCheck = summary?.checks.find((check) => check.id === 'vulnerabilities')
+  const vulnerabilityReason = vulnerabilityReasonKey(vulnerabilityCheck?.detail ?? null, isWindows)
 
   const filteredGroups = useMemo(() => {
     if (severityFilter === 'all') return groups
@@ -654,70 +624,30 @@ export default function VMSecurityDetailPage() {
 
   const triggerSecurityScan = async () => {
     if (!machineId || scanTriggering || scanProgress) return
-    
+
     setScanTriggering(true)
     setScanFallbackStart(new Date().toISOString())
-    
-    try {
-      // Step 1: Call API endpoint to validate and create audit log
-      // ISO 27001 A.12.4.1: Event logging
-      const apiResponse = await fetch(`/api/machines/${machineId}/scan`, {
-        method: 'POST'
-      })
 
-      if (!apiResponse.ok) {
-        const errorData = await apiResponse.json()
-        pushToast(errorData.error || t('buttons.close'), 'error')
-        setScanTriggering(false)
+    const fail = (message: string) => {
+      pushToast(message, 'error')
+      setScanTriggering(false)
+      setScanFallbackStart(null)
+    }
+
+    try {
+      // The server sends the request to the agent itself
+      const res = await fetch(`/api/machines/${machineId}/scan`, { method: 'POST' })
+      if (res.ok) {
+        pushToast(t('toasts.scanStarted'), 'success')
         return
       }
-
-      // Step 2: Trigger scan via authenticated WebSocket
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-      const wsUrl = `${protocol}//${window.location.host}/ws/web`
-      const ws = new WebSocket(wsUrl)
-      
-      ws.onopen = () => {
-        ws.send(JSON.stringify({
-          type: 'trigger_scan',
-          machineId
-        }))
-      }
-      
-      ws.onmessage = (event) => {
-        try {
-          const data = JSON.parse(event.data)
-          if (data.type === 'scan_triggered') {
-            pushToast(t('handbook.sections.scanInterval.description'), 'success')
-            // Keep animation running - will stop when scan_completed arrives
-          } else if (data.type === 'error') {
-            pushToast(data.message || t('buttons.close'), 'error')
-            setScanTriggering(false)
-          }
-        } catch (e) {
-          console.error('Error parsing WebSocket message:', e)
-        }
-        ws.close()
-      }
-      
-      ws.onerror = () => {
-        pushToast('Verbindungsfehler. Bitte erneut versuchen.', 'error')
-        setScanTriggering(false)
-        ws.close()
-      }
-      
-      // Timeout after 30 seconds - stop animation if no response
-      setTimeout(() => {
-        if (scanTriggering) {
-          pushToast('Scan dauert länger als erwartet. Prüfen Sie die Logs.', 'info')
-          setScanTriggering(false)
-        }
-      }, 30000)
-      
+      const data = await res.json().catch(() => null)
+      if (res.status === 403) fail(t('scanErrors.forbidden'))
+      else if (res.status === 404) fail(t('scanErrors.notFound'))
+      else fail(SCAN_ERRORS.includes(data?.error) ? t(`scanErrors.${data.error}`) : t('toasts.scanFailed'))
     } catch (error) {
-      pushToast('Fehler beim Starten des Scans.', 'error')
       console.error('Scan trigger error:', error)
-      setScanTriggering(false)
+      fail(t('toasts.connectionError'))
     }
   }
 
@@ -757,21 +687,9 @@ export default function VMSecurityDetailPage() {
     if (!nextScanTime) {
       return t('handbook.sections.scanInterval.description')
     }
-    
-    const now = new Date()
-    const timeUntilNext = nextScanTime.getTime() - now.getTime()
-    const minutesUntilNext = Math.ceil(timeUntilNext / (1000 * 60))
-    
-    if (minutesUntilNext <= 0) {
-      return locale === 'de'
-        ? 'Security-Scans werden alle 30 Minuten automatisch vom Agent durchgeführt. Der nächste Scan läuft gerade oder startet in Kürze.'
-        : 'Security scans are run automatically by the agent every 30 minutes. The next scan is running now or will start shortly.'
-    }
-    
-    return locale === 'de'
-      ? `Security-Scans werden alle 30 Minuten automatisch vom Agent durchgeführt. Nächster Scan in ${minutesUntilNext} Minute${minutesUntilNext !== 1 ? 'n' : ''}.`
-      : `Security scans are run automatically by the agent every 30 minutes. Next scan in ${minutesUntilNext} minute${minutesUntilNext !== 1 ? 's' : ''}.`
-  }, [nextScanTime, locale, t])
+    const minutes = Math.ceil((nextScanTime.getTime() - Date.now()) / (1000 * 60))
+    return minutes <= 0 ? t('lastScan.nextDue') : t('lastScan.nextIn', { minutes })
+  }, [nextScanTime, t])
 
   const bannerProgress = useMemo(() => {
     if (scanProgress) return scanProgress
@@ -855,18 +773,20 @@ export default function VMSecurityDetailPage() {
           <div className="flex gap-2">
             <StatusBadge
               icon={<ShieldAlert className="h-4 w-4" />}
-              label={locale === 'de' ? `${meta.openEvents} offene Events` : `${meta.openEvents} open events`}
-              tone={meta.openEvents > 0 ? 'warn' : 'good'}
+              label={t('header.openEvents', { count: meta.openEvents })}
+              tone={meta.openEvents > 0 ? 'warn' : allChecked ? 'good' : 'info'}
             />
-            <StatusBadge
-              icon={highestSeverity === 'info' ? <ShieldCheck className="h-4 w-4" /> : <ListChecks className="h-4 w-4" />}
-              label={
-                highestSeverity === 'info'
-                  ? (locale === 'de' ? 'Keine Bedrohungen' : 'No threats')
-                  : (locale === 'de' ? `Schweregrad: ${highestSeverity.toUpperCase()}` : `Severity: ${highestSeverity.toUpperCase()}`)
-              }
-              tone={highestSeverity === 'critical' || highestSeverity === 'high' ? 'warn' : highestSeverity === 'info' ? 'good' : 'info'}
-            />
+            {summary && (
+              <StatusBadge
+                icon={highestSeverity === null && allChecked ? <ShieldCheck className="h-4 w-4" /> : <ListChecks className="h-4 w-4" />}
+                label={
+                  highestSeverity
+                    ? t('header.severity', { severity: tSeverity(highestSeverity) })
+                    : allChecked ? t('header.noIssues') : t('header.incomplete')
+                }
+                tone={highestSeverity === 'critical' || highestSeverity === 'high' ? 'warn' : highestSeverity === null && allChecked ? 'good' : 'info'}
+              />
+            )}
           </div>
         </div>
 
@@ -877,7 +797,7 @@ export default function VMSecurityDetailPage() {
                 <ShieldAlert className="h-4 w-4" />
                 <span className="text-sm font-semibold">{t('handbook.sections.scanInterval.title')}</span>
                 <span className="text-xs uppercase tracking-[0.16em] px-2 py-1 rounded-full border border-cyan-400/40 bg-cyan-400/10">
-                  {bannerProgress.phase}
+                  {SCAN_PHASES.includes(bannerProgress.phase) ? t(`liveScan.phase.${bannerProgress.phase}`) : bannerProgress.phase}
                 </span>
               </div>
               <div className="text-xs text-slate-200">
@@ -894,6 +814,8 @@ export default function VMSecurityDetailPage() {
             </div>
           </div>
         )}
+
+        {summary && <SecurityChecks checks={summary.checks} isWindows={isWindows} />}
 
         {loading ? (
           <div className="text-slate-400 text-sm">{t('emptyStates.events.hint')}</div>
@@ -941,83 +863,44 @@ export default function VMSecurityDetailPage() {
               </ExpandableSectionCard>
 
               <ExpandableSectionCard
-                title={`${locale === 'de' ? 'Schwachstellen' : 'Vulnerabilities'} (${vulnerabilities.total})`}
+                title={summary && vulnerabilityCheck?.status !== 'unavailable'
+                  ? `${t('sections.vulnerabilities')} (${summary.vulnerabilities.total})`
+                  : t('sections.vulnerabilities')}
                 icon={<ShieldAlert className="h-4 w-4" />}
-                helper={locale === 'de' ? 'Abgeglichene CVEs gegen installierte Pakete.' : 'Matched CVEs against installed packages.'}
+                helper={t('tooltips.vulnerabilities')}
                 expanded={vulnerabilitiesExpanded}
                 onToggle={() => setVulnerabilitiesExpanded(!vulnerabilitiesExpanded)}
-                badge={vulnerabilities.total > 0 ? (
+                badge={summary && summary.vulnerabilities.total > 0 ? (
                   <span className="ml-1 inline-flex items-center justify-center rounded-full bg-rose-600 text-white text-[10px] font-bold leading-none px-2 py-0.5">
-                    {vulnerabilities.total}
+                    {summary.vulnerabilities.total}
                   </span>
                 ) : null}
                 actionButton={
-                  vulnerabilities.total > 0 ? (
+                  summary && summary.vulnerabilities.total > 0 ? (
                     <div className="flex items-center gap-2 text-[11px] uppercase tracking-[0.14em] text-slate-200 pointer-events-none">
                       <span className="px-2 py-1 rounded border border-rose-500/60 bg-rose-500/10">
-                        {locale === 'de' ? 'Kritisch' : 'Critical'}: {vulnerabilities.counts.critical}
+                        {tSeverity('critical')}: {summary.vulnerabilities.critical}
                       </span>
                       <span className="px-2 py-1 rounded border border-amber-500/60 bg-amber-500/10">
-                        High: {vulnerabilities.counts.high}
+                        {tSeverity('high')}: {summary.vulnerabilities.high}
                       </span>
                     </div>
                   ) : null
                 }
               >
-                {vulnerabilities.items.length === 0 ? (
-                  <EmptyHint
-                    text={locale === 'de' ? 'Keine CVEs gefunden.' : 'No CVEs detected.'}
-                    detail={locale === 'de' ? 'Sobald Pakete mit bekannten CVEs erkannt werden, erscheinen sie hier.' : 'Once packages match known CVEs they will show up here.'}
-                  />
+                {summary && (vulnerabilityCheck?.status === 'unavailable' ? (
+                  <p className="text-sm text-slate-300">
+                    {vulnerabilityReason ? tChecks(vulnerabilityReason) : tChecks('status.unavailable')}
+                  </p>
                 ) : (
-                  <div className="space-y-3">
-                    <div className="space-y-2 max-h-[360px] overflow-auto pr-1">
-                      {vulnerabilities.items.map((vuln) => (
-                        <div
-                          key={vuln.id}
-                          className="rounded-lg border border-slate-800 bg-[#0C121A]/80 p-3"
-                        >
-                          <div className="flex items-center justify-between gap-3">
-                            <a
-                              href={getVulnerabilityLink(vuln.cveId)}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="text-sm font-semibold text-cyan-200 hover:text-cyan-50"
-                            >
-                              {vuln.cveId}
-                            </a>
-                            <SeverityPill severity={vuln.severity} />
-                          </div>
-                          <div className="text-xs text-slate-300 flex items-center gap-2 mt-1">
-                            <span className="font-mono text-slate-200">{vuln.packageName}</span>
-                            <span className="text-slate-500">•</span>
-                            <span className="text-slate-200">{vuln.packageVersion}</span>
-                            {typeof vuln.score === 'number' && (
-                              <span className="ml-auto px-2 py-0.5 rounded border border-slate-700 text-[11px] text-slate-100">
-                                CVSS {vuln.score.toFixed(1)}
-                              </span>
-                            )}
-                          </div>
-                          {vuln.description && (
-                            <p className="text-xs text-slate-400 mt-2 leading-relaxed">
-                              {vuln.description}
-                            </p>
-                          )}
-                          <div className="text-[11px] text-slate-500 mt-2">
-                            {formatDistanceToNow(new Date(vuln.createdAt), { locale: dateLocale })} ago
-                          </div>
-                        </div>
-                      ))}
-                      {vulnerabilities.nextCursor && (
-                        <LoadMoreButton
-                          loading={vulnerabilitiesLoadingMore}
-                          locale={locale}
-                          onClick={() => loadVulnerabilities(vulnerabilities.nextCursor ?? undefined)}
-                        />
-                      )}
-                    </div>
-                  </div>
-                )}
+                  <VulnerablePackages
+                    machineId={machineId}
+                    version={vulnerabilityVersion}
+                    unfixed={summary.vulnerabilities.unfixed}
+                    restartPending={summary.restartPending}
+                    checked={vulnerabilityCheck?.status === 'ok'}
+                  />
+                ))}
               </ExpandableSectionCard>
 
               <ExpandableSectionCard
@@ -1274,16 +1157,16 @@ export default function VMSecurityDetailPage() {
 
             <div className="space-y-4">
               <SectionCard 
-                title={locale === 'de' ? 'Letzter Scan' : 'Last Scan'}
+                title={t('lastScan.title')}
                 icon={<ActivitySquare className="h-4 w-4" />}
                 helper={scanHelperText}
               >
                 {meta.lastScan ? (
                   <div className="text-sm text-slate-200">
-                    {locale === 'de' ? 'Vor ' : ''}{formatDistanceToNow(new Date(meta.lastScan), { locale: dateLocale })}{locale === 'de' ? ' durchgeführt.' : ' ago'}
+                    {t('lastScan.performed', { distance: formatDistanceToNow(new Date(meta.lastScan), { addSuffix: true, locale: dateLocale }) })}
                   </div>
                 ) : (
-                  <div className="text-sm text-slate-400">{locale === 'de' ? 'Noch kein Scan registriert.' : 'No scan recorded yet.'}</div>
+                  <div className="text-sm text-slate-400">{t('lastScan.none')}</div>
                 )}
                 <div className="mt-3 space-y-2">
                   <button
@@ -1293,10 +1176,10 @@ export default function VMSecurityDetailPage() {
                 >
                   <RefreshCw className={`h-4 w-4 ${scanTriggering ? 'animate-spin' : ''}`} />
                   {scanTriggering
-                    ? (locale === 'de' ? 'Scan wird gestartet...' : 'Starting scan...')
+                    ? t('scanButton.starting')
                     : bannerProgress
                       ? t('liveScan.running')
-                      : (locale === 'de' ? 'Scan jetzt starten' : 'Start scan now')}
+                      : t('scanButton.start')}
                 </button>
                 {bannerProgress && (
                   <p className="text-xs text-slate-400">
@@ -1504,7 +1387,7 @@ export default function VMSecurityDetailPage() {
             </div>
             <div className="p-6 overflow-y-auto max-h-[calc(85vh-4rem)] space-y-6">
               
-              {/* File Integrity Monitoring */}
+              {/* File integrity */}
               <div className="space-y-3">
                 <h3 className="text-sm font-semibold text-cyan-300 uppercase tracking-wider flex items-center gap-2">
                   <ShieldCheck className="h-4 w-4" />
@@ -1514,164 +1397,72 @@ export default function VMSecurityDetailPage() {
                   {isWindows ? t('handbook.sections.fileIntegrity.descriptionWindows') : t('handbook.sections.fileIntegrity.description')}
                 </p>
                 <div className="bg-slate-800/50 rounded-lg p-3 border border-slate-700">
-                  <p className="text-xs text-slate-400 mb-2 font-medium">{t('handbook.sections.fileIntegrity.files')}:</p>
-                  <div className={cn('gap-1 text-xs font-mono text-slate-300', isWindows ? 'space-y-1' : 'grid grid-cols-2')}>
-                    {handbookData.fileIntegrity.map((file: string) => (
-                      <span key={file}>{file}</span>
+                  <p className="text-xs text-slate-400 mb-2 font-medium">{t('handbook.sections.fileIntegrity.paths')}:</p>
+                  <div className={cn('gap-1 text-xs font-mono text-slate-300 break-all', isWindows ? 'space-y-1' : 'grid grid-cols-2')}>
+                    {handbookData.integrityPaths.map((path) => (
+                      <span key={path}>{path}</span>
                     ))}
                   </div>
                 </div>
               </div>
 
-              {/* Config Drift Detection — only shown for Linux (agent stub returns empty on Windows) */}
-              {!isWindows && (
-                <div className="space-y-3">
-                  <h3 className="text-sm font-semibold text-amber-300 uppercase tracking-wider flex items-center gap-2">
-                    <ListChecks className="h-4 w-4" />
-                    {t('handbook.sections.configDrift.title')}
-                  </h3>
-                  <p className="text-sm text-slate-300">
-                    {t('handbook.sections.configDrift.description')}
-                  </p>
-                  <div className="bg-slate-800/50 rounded-lg p-3 border border-slate-700">
-                    <p className="text-xs text-slate-400 mb-2 font-medium">{t('handbook.sections.configDrift.sshConfig')}:</p>
-                    <div className="space-y-1 text-xs">
-                      {handbookData.configDrift.map((exp: any) => (
-                        <div key={exp.key} className="flex justify-between">
-                          <span className="font-mono text-slate-300">{exp.key}</span>
-                          <span className="text-emerald-400">{exp.value}</span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* Auth Log Monitoring */}
-              <div className="space-y-3">
-                <h3 className="text-sm font-semibold text-rose-300 uppercase tracking-wider flex items-center gap-2">
-                  <ShieldAlert className="h-4 w-4" />
-                  {t('handbook.sections.authLogMonitoring.title')}
+              {/* SSH configuration */}
+              <div className="space-y-3 pt-2 border-t border-slate-700">
+                <h3 className="text-sm font-semibold text-amber-300 uppercase tracking-wider flex items-center gap-2">
+                  <ListChecks className="h-4 w-4" />
+                  {t('handbook.sections.sshConfig.title')}
                 </h3>
                 <p className="text-sm text-slate-300">
-                  {isWindows ? t('handbook.sections.authLogMonitoring.descriptionWindows') : t('handbook.sections.authLogMonitoring.description')}
+                  {isWindows ? t('handbook.sections.sshConfig.descriptionWindows') : t('handbook.sections.sshConfig.description')}
                 </p>
-                <div className="bg-slate-800/50 rounded-lg p-3 border border-slate-700 space-y-2">
-                  <div>
-                    <p className="text-xs text-slate-400 font-medium">{t('handbook.sections.authLogMonitoring.failedLogins')}:</p>
-                    <div className="text-xs text-slate-300 mt-1 space-y-0.5">
-                      {handbookData.failedAttempts.map((attempt: any) => (
-                        <div key={attempt.range}>• {attempt.range} → <span className={
-                          attempt.severity === 'critical' ? 'text-rose-400' :
-                          attempt.severity === 'high' ? 'text-orange-400' :
-                          'text-amber-400'
-                        }>{attempt.severity}</span></div>
-                      ))}
-                    </div>
-                  </div>
-                  {!isWindows && (
-                    <div>
-                      <p className="text-xs text-slate-400 font-medium">{t('handbook.sections.authLogMonitoring.rootLogins')}:</p>
-                      <p className="text-xs text-slate-300">{t('handbook.sections.authLogMonitoring.rootLoginsDetail')}</p>
-                    </div>
-                  )}
-                </div>
-                <div className="bg-slate-800/50 rounded-lg p-3 border border-slate-700">
-                  <p className="text-xs text-slate-400 mb-2 font-medium">
-                    {isWindows ? t('handbook.sections.authLogMonitoring.monitoredSources') : t('handbook.sections.authLogMonitoring.monitoredFiles')}:
-                  </p>
-                  <div className="text-xs font-mono text-slate-300 space-y-0.5">
-                    {handbookData.logFiles.map((logfile: string) => (
-                      <div key={logfile}>{logfile}</div>
+                {handbookData.sshRules.length > 0 && (
+                  <div className="bg-slate-800/50 rounded-lg p-3 border border-slate-700 space-y-1 text-xs">
+                    {handbookData.sshRules.map((rule) => (
+                      <div key={rule.setting} className="flex justify-between gap-3">
+                        <span className="font-mono text-slate-300">{rule.setting}</span>
+                        <span className="text-slate-400">{tSeverity(rule.severity)}</span>
+                      </div>
                     ))}
                   </div>
+                )}
+              </div>
+
+              {/* Logins */}
+              <div className="space-y-3 pt-2 border-t border-slate-700">
+                <h3 className="text-sm font-semibold text-rose-300 uppercase tracking-wider flex items-center gap-2">
+                  <ShieldAlert className="h-4 w-4" />
+                  {t('handbook.sections.logins.title')}
+                </h3>
+                <p className="text-sm text-slate-300">
+                  {isWindows ? t('handbook.sections.logins.descriptionWindows') : t('handbook.sections.logins.description')}
+                </p>
+                <div className="bg-slate-800/50 rounded-lg p-3 border border-slate-700 space-y-1 text-xs">
+                  {handbookData.loginThresholds.map((threshold) => (
+                    <div key={threshold.key} className="flex justify-between gap-3">
+                      <span className="text-slate-300">{t(`handbook.sections.logins.${threshold.key}`)}</span>
+                      <span className="text-slate-400">{tSeverity(threshold.severity)}</span>
+                    </div>
+                  ))}
                 </div>
               </div>
 
-              {/* Scan Interval */}
+              {/* CVE check */}
+              <div className="space-y-3 pt-2 border-t border-slate-700">
+                <h3 className="text-sm font-semibold text-cyan-200 uppercase tracking-wider flex items-center gap-2">
+                  <PackageSearch className="h-4 w-4" />
+                  {t('handbook.sections.cve.title')}
+                </h3>
+                <p className="text-sm text-slate-300">{t('handbook.sections.cve.description')}</p>
+                <p className="text-sm text-slate-300">{t('handbook.sections.cve.coverage')}</p>
+              </div>
+
+              {/* Scan interval */}
               <div className="space-y-3 pt-2 border-t border-slate-700">
                 <h3 className="text-sm font-semibold text-slate-300 uppercase tracking-wider flex items-center gap-2">
                   <ActivitySquare className="h-4 w-4" />
                   {t('handbook.sections.scanInterval.title')}
                 </h3>
-                <p className="text-sm text-slate-300">
-                  {locale === 'de' 
-                    ? `${t('handbook.sections.scanInterval.description')} ${t('handbook.sections.scanInterval.interval')} automatisch vom Agent durchgeführt.`
-                    : t('handbook.sections.scanInterval.description')}
-                </p>
-              </div>
-
-              <div className="space-y-3 pt-2 border-t border-slate-700">
-                <h3 className="text-sm font-semibold text-cyan-200 uppercase tracking-wider flex items-center gap-2">
-                  <ShieldAlert className="h-4 w-4" />
-                  {t('handbook.sections.cveSync.title')}
-                </h3>
-                <p className="text-sm text-slate-300">
-                  {t('handbook.sections.cveSync.description')}
-                </p>
-                <div className="space-y-2 text-xs text-slate-300">
-                  <div className="rounded-lg border border-slate-700 bg-slate-800/50 p-3">
-                    <div className="font-semibold text-slate-100 mb-1">
-                      {t('handbook.sections.cveSync.automatic')}
-                    </div>
-                    <div className="text-slate-400">{t('handbook.sections.cveSync.manual')}</div>
-                  </div>
-                  <div className="rounded-lg border border-slate-700 bg-slate-900/70 p-3">
-                    <div className="font-semibold text-slate-100 mb-1">API</div>
-                    <code className="block text-cyan-200">POST /api/security/cve</code>
-                    <code className="block text-cyan-200 mt-1">GET /api/security/cve</code>
-                    <p className="mt-2 text-slate-400">{t('handbook.sections.cveSync.apiHint')}</p>
-                  </div>
-                </div>
-              </div>
-
-              <div className="space-y-3 pt-2 border-t border-slate-700">
-                <h3 className="text-sm font-semibold text-cyan-300 uppercase tracking-wider flex items-center gap-2">
-                  <BookOpen className="h-4 w-4" />
-                  {t('handbook.sections.cveCoverage.title')}
-                </h3>
-                <p className="text-sm text-slate-300">
-                  {t('handbook.sections.cveCoverage.description')}
-                </p>
-                <div className="bg-slate-800/50 rounded-lg p-3 border border-slate-700">
-                  <ul className="text-xs text-slate-200 space-y-1">
-                    {handbookData.cveCoverageBullets.map((key) => (
-                      <li key={key}>• {t(`handbook.sections.cveCoverage.bullets.${key}`)}</li>
-                    ))}
-                  </ul>
-                </div>
-              </div>
-
-              {/* Severity Classification */}
-              <div className="space-y-3 pt-2 border-t border-slate-700">
-                <h3 className="text-sm font-semibold text-amber-300 uppercase tracking-wider flex items-center gap-2">
-                  <AlertTriangle className="h-4 w-4" />
-                  {t('handbook.sections.severityClassification.title')}
-                </h3>
-                <p className="text-sm text-slate-300">
-                  {isWindows ? t('handbook.sections.severityClassification.descriptionWindows') : t('handbook.sections.severityClassification.description')}
-                </p>
-                <div className="bg-slate-800/50 rounded-lg p-3 border border-slate-700 space-y-3">
-                  <div>
-                    <p className="text-xs font-semibold text-orange-300">{t('handbook.sections.severityClassification.high')}</p>
-                    <p className="text-xs font-mono text-slate-400 mt-0.5">{isWindows ? t('handbook.sections.severityClassification.highPathsWindows') : t('handbook.sections.severityClassification.highPaths')}</p>
-                  </div>
-                  <div>
-                    <p className="text-xs font-semibold text-amber-300">{t('handbook.sections.severityClassification.medium')}</p>
-                    <p className="text-xs font-mono text-slate-400 mt-0.5">{isWindows ? t('handbook.sections.severityClassification.mediumPathsWindows') : t('handbook.sections.severityClassification.mediumPaths')}</p>
-                  </div>
-                  <div>
-                    <p className="text-xs font-semibold text-slate-400">{t('handbook.sections.severityClassification.low')}</p>
-                    <p className="text-xs font-mono text-slate-500 mt-0.5">{isWindows ? t('handbook.sections.severityClassification.lowPathsWindows') : t('handbook.sections.severityClassification.lowPaths')}</p>
-                  </div>
-                  <div>
-                    <p className="text-xs font-semibold text-slate-500">{t('handbook.sections.severityClassification.ignored')}</p>
-                    <p className="text-xs font-mono text-slate-600 mt-0.5">{isWindows ? t('handbook.sections.severityClassification.ignoredPathsWindows') : t('handbook.sections.severityClassification.ignoredPaths')}</p>
-                  </div>
-                </div>
-                <p className="text-xs text-slate-400 italic">
-                  {t('handbook.sections.severityClassification.filterNote')}
-                </p>
+                <p className="text-sm text-slate-300">{t('handbook.sections.scanInterval.description')}</p>
               </div>
 
             </div>
@@ -1685,13 +1476,6 @@ export default function VMSecurityDetailPage() {
       )}
     </AppShell>
   )
-}
-
-function getVulnerabilityLink(cveId: string) {
-  if (!cveId) return '#'
-  return cveId.toUpperCase().startsWith('CVE-')
-    ? `https://nvd.nist.gov/vuln/detail/${cveId}`
-    : `https://osv.dev/vulnerability/${cveId}`
 }
 
 function LoadMoreButton({ loading, locale, onClick }: { loading: boolean; locale: string; onClick: () => void }) {
@@ -1801,24 +1585,6 @@ function EmptyHint({ text, detail }: { text: string; detail: string }) {
       <div className="font-medium text-white/90">{text}</div>
       <p className="text-xs text-slate-400 leading-relaxed">{detail}</p>
     </div>
-  )
-}
-
-function SeverityPill({ severity }: { severity: string }) {
-  const tone =
-    severity === 'critical'
-      ? 'border-rose-500/60 text-rose-200 bg-rose-500/10'
-      : severity === 'high'
-        ? 'border-orange-500/60 text-orange-200 bg-orange-500/10'
-        : severity === 'medium'
-          ? 'border-amber-400/60 text-amber-200 bg-amber-500/10'
-          : severity === 'low'
-            ? 'border-slate-600 text-slate-400 bg-slate-800/60'
-            : 'border-slate-700 text-slate-200 bg-slate-800/60'
-  return (
-    <span className={`text-[11px] uppercase tracking-[0.2em] px-2 py-1 rounded-full border ${tone}`}>
-      {severity}
-    </span>
   )
 }
 

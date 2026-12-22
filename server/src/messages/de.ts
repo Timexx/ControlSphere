@@ -79,7 +79,46 @@ const messages = {
     critical: 'Kritisch',
     high: 'Hoch',
     medium: 'Mittel',
-    low: 'Niedrig'
+    low: 'Niedrig',
+    unknown: 'Unbekannt',
+    info: 'Info'
+  },
+  securityChecks: {
+    title: 'Sicherheitsprüfungen',
+    names: {
+      packages: 'Paketliste',
+      integrity: 'Dateiintegrität',
+      config: 'SSH-Konfiguration',
+      logins: 'Login-Überwachung',
+      vulnerabilities: 'CVE-Abgleich'
+    },
+    status: {
+      ok: 'Aktiv',
+      unavailable: 'Prüfung nicht aktiv',
+      error: 'Prüfung fehlgeschlagen',
+      stale: 'Veraltet',
+      unknown: 'Noch kein Ergebnis'
+    },
+    updateAgent: 'Agent aktualisieren',
+    reason: {
+      unsupportedSystem: 'CVE-Abdeckung für dieses System nicht verfügbar',
+      unsupportedWindows: 'CVE-Abdeckung für Windows-Software nicht verfügbar',
+      agentOutdated: 'Der Agent ist zu alt für den CVE-Abgleich',
+      kernelNotCovered: 'Der Kernel des Raspberry Pi wird nicht abgedeckt'
+    },
+    inactive: '{count, plural, one {# Prüfung nicht aktiv} other {# Prüfungen nicht aktiv}}'
+  },
+  vulnerablePackages: {
+    restartPending: 'Ein neuer Kernel ist installiert, aktiv wird er erst nach einem Neustart.',
+    runningKernel: 'Laufender Kernel',
+    fixedIn: 'Behoben in {version}',
+    none: 'Keine per Update behebbaren Schwachstellen.',
+    incomplete: 'Noch kein vollständiges Ergebnis.',
+    unfixed: 'Ohne verfügbaren Fix ({count, number})',
+    loading: 'Lädt…',
+    loadMore: 'Mehr laden',
+    loadFailed: 'Laden fehlgeschlagen.',
+    retry: 'Erneut versuchen'
   },
   appShell: {
     nav: {
@@ -343,12 +382,14 @@ const messages = {
       title: 'Security Center',
       open: '{count, plural, one {# Event} other {# Events}} offen • {severity}',
       safe: 'Keine offenen Events • System sicher',
+      notFullyChecked: 'Nicht vollständig geprüft',
       vulnerabilitiesFound: 'Schwachstellen gefunden — Details ansehen',
       severity: {
         critical: 'Kritisch',
         high: 'Hoch',
         medium: 'Mittel',
         low: 'Niedrig',
+        unknown: 'Unbekannt',
         info: 'Info'
       }
     },
@@ -584,7 +625,8 @@ const messages = {
       critical: 'Kritisch',
       high: 'Hoch',
       medium: 'Mittel',
-      low: 'Niedrig'
+      low: 'Niedrig',
+      unknown: 'Unbekannt'
     },
     header: {
       eyebrow: 'Security Center',
@@ -594,6 +636,7 @@ const messages = {
     badges: {
       systems: '{count, plural, one {# System} other {# Systeme}}',
       stable: '{count, plural, one {# stabil} other {# stabil}}',
+      unchecked: '{count} nicht vollständig geprüft',
       open: '{count, plural, one {# offen} other {# offen}}'
     },
     states: {
@@ -601,67 +644,71 @@ const messages = {
       empty: 'Keine Systeme gefunden.'
     },
     cveSync: {
-      eyebrow: 'CVE Mirror',
-      title: 'CVE Sync & Matching',
-      subtitle: 'Nutzt OSV-Daten und erkannte Paket-Ökosysteme, um Schwachstellen aktuell zu halten.',
-      automatic: 'Automatischer Trigger: alle 2 Stunden nach Serverstart (auf erkannte Paket-Ökosysteme begrenzt).',
-      manual: 'Manueller Trigger: sofortiges Sync anstoßen, um CVE-Daten jetzt zu aktualisieren.',
+      eyebrow: 'Schwachstellen',
+      title: 'CVE-Abgleich',
+      subtitle: 'Vergleicht die installierten Pakete mit der OSV-Datenbank.',
+      automatic: 'Automatisch: täglich und wenn sich Pakete ändern.',
+      manual: 'Manuell: Admins starten den Abgleich sofort.',
       beta: 'Beta-Phase: Das System befindet sich noch in der Entwicklung und kann möglicherweise einige Sicherheitslücken übersehen.',
-      button: 'CVE-Sync jetzt starten',
-      buttonLoading: 'Sync läuft...',
-      state: 'Status: {status} • Letzter Sync: {lastSync}',
+      button: 'Jetzt abgleichen',
+      buttonLoading: 'Wird gestartet...',
+      lastSync: 'Letzter Abgleich',
       stateUnknown: 'unbekannt',
+      running: 'Abgleich läuft...',
+      progress: '{done, number} von {total, number} Einträgen',
       status: {
-        started: 'Manueller CVE-Sync gestartet.',
-        alreadyRunning: 'Ein CVE-Sync läuft bereits.',
-        failed: 'CVE-Sync konnte nicht gestartet werden.'
+        started: 'Abgleich gestartet.',
+        alreadyRunning: 'Ein Abgleich läuft bereits.',
+        forbidden: 'Nur Admins können den Abgleich starten.',
+        failed: 'Der Abgleich konnte nicht gestartet werden.'
       },
-      viewMirror: 'CVE-Mirror ansehen',
-      mode: 'Modus: {mode}',
-      coverage: 'Ökosysteme: {count} • CVEs: {total}',
-      infoButton: 'Informationen zu CVE-Quellen'
+      viewMirror: 'CVE-Liste ansehen',
+      infoButton: 'So funktioniert der CVE-Abgleich'
     },
     cveInfoDialog: {
-      title: 'CVE-Datenquellen',
-      subtitle: 'Informationen über die verwendeten CVE-Quellen und -Ökosysteme',
+      title: 'So funktioniert der CVE-Abgleich',
+      subtitle: 'Datenquelle und Abdeckung',
       source: {
         title: 'Datenquelle',
-        description: 'CVE-Daten werden von der Open Source Vulnerabilities (OSV) Datenbank bezogen, einer umfassenden Quelle für Sicherheitslücken in Open-Source-Software.',
+        description: 'Der Server fragt die Quellpakete deiner Maschinen bei der OSV-Datenbank (Open Source Vulnerabilities) ab.',
         api: {
-          label: 'OSV Batch API'
-        },
-        storage: {
-          label: 'Google Cloud Storage'
+          label: 'OSV API'
         }
       },
       ecosystems: {
-        title: 'Unterstützte Ökosysteme'
+        title: 'Unterstützte Systeme',
+        windows: 'Windows-Software wird nicht abgeglichen.'
       },
       updateCycle: {
-        title: 'Aktualisierungszyklus',
-        description: 'Der Server synchronisiert die CVE-Datenbank automatisch alle 24 Stunden. Sie können auch manuell eine Synchronisierung anstoßen, um die neuesten Sicherheitsinformationen zu erhalten.'
+        title: 'Wann wird abgeglichen?',
+        description: 'Täglich, wenn sich die Pakete einer Maschine ändern und auf Knopfdruck.'
       },
       note: {
         title: 'Hinweis:',
-        description: 'Alle CVE-Daten werden zentral auf dem Server gespeichert und mit den installierten Paketen Ihrer Systeme abgeglichen. Dies gewährleistet eine konsistente und vertrauenswürdige Schwachstellenerkennung.'
+        description: 'Die Zähler je Schweregrad enthalten nur, was ein Update beheben kann. CVEs ohne verfügbaren Fix werden getrennt aufgeführt.'
       }
     },
     cveDialog: {
-      title: 'CVE Mirror',
-      subtitle: 'Neueste gespiegelte CVEs mit Quellen und Veröffentlichungsdatum.',
+      title: 'CVEs auf deinen Maschinen',
+      subtitle: 'Die schwersten zuerst.',
       loading: 'Lade CVEs...',
-      empty: 'Noch keine CVEs gespiegelt.',
-      published: 'Veröffentlicht: {date}',
+      empty: 'Noch keine CVEs gefunden.',
       searchPlaceholder: 'Suche nach ID oder Beschreibung',
       filterSeverity: 'Schweregrad',
       filterAll: 'Alle',
-      noResults: 'Keine CVEs passen zu deinen Filtern.'
+      noResults: 'Keine CVEs passen zu deinen Filtern.',
+      machines: 'Maschinen:',
+      fixable: 'Update verfügbar:',
+      yes: 'Ja',
+      no: 'Nein',
+      loadMore: 'Mehr laden'
     },
     cards: {
       status: {
         good: 'Sicher',
         warn: 'Achtung',
-        critical: 'Kritisch'
+        critical: 'Kritisch',
+        unknown: 'Nicht vollständig geprüft'
       },
       agent: 'Agent:',
       events: 'Events: {count}',
@@ -673,7 +720,11 @@ const messages = {
     header: {
       eyebrow: 'SECURITY DETAIL',
       title: 'Schwachstellen-Analyse',
-      subtitle: 'Echtzeit-Sicherheitsereignisse und Systemzustand'
+      subtitle: 'Echtzeit-Sicherheitsereignisse und Systemzustand',
+      openEvents: '{count, plural, one {# offenes Event} other {# offene Events}}',
+      severity: 'Schweregrad: {severity}',
+      noIssues: 'Keine offenen Probleme',
+      incomplete: 'Prüfung nicht vollständig'
     },
     tabs: {
       events: 'Sicherheitsereignisse',
@@ -682,6 +733,7 @@ const messages = {
       ports: 'Ports'
     },
     sections: {
+      vulnerabilities: 'Schwachstellen',
       securityEvents: 'Sicherheitsereignisse',
       auditLogs: 'Audit Logs',
       packages: 'Pakete',
@@ -723,21 +775,35 @@ const messages = {
     },
     liveScan: {
       running: 'Scan läuft...',
+      phase: {
+        starting: 'Start',
+        running: 'Läuft',
+        inventory: 'Pakete',
+        integrity: 'Dateien',
+        config: 'Konfiguration',
+        finalizing: 'Abschluss'
+      },
       eta: 'Verbleibend: {seconds}s'
     },
-    scanButton: {
-      disabled: 'Aktiver Scan läuft – bitte auf Abschluss warten.'
+    lastScan: {
+      title: 'Letzter Scan',
+      performed: 'Durchgeführt {distance}.',
+      none: 'Noch kein Scan registriert.',
+      nextDue: 'Der Agent scannt alle 30 Minuten. Der nächste Scan läuft gerade oder startet in Kürze.',
+      nextIn: 'Der Agent scannt alle 30 Minuten. Nächster Scan in {minutes, plural, one {# Minute} other {# Minuten}}.'
     },
-    cveDialog: {
-      title: 'CVE Mirror',
-      subtitle: 'Neueste gespiegelte CVEs mit Quellen und Veröffentlichungsdatum.',
-      loading: 'Lade CVEs...',
-      empty: 'Noch keine CVEs gespiegelt.',
-      published: 'Veröffentlicht: {date}',
-      searchPlaceholder: 'Suche nach ID oder Beschreibung',
-      filterSeverity: 'Schweregrad',
-      filterAll: 'Alle',
-      noResults: 'Keine CVEs passen zu deinen Filtern.'
+    scanErrors: {
+      agent_offline: 'Der Agent ist offline.',
+      machine_key_missing: 'Für diese Maschine fehlt der Schlüssel. Bitte den Agent neu installieren.',
+      server_starting: 'Der Server startet gerade. Bitte gleich noch einmal versuchen.',
+      dispatch_failed: 'Die Anfrage konnte nicht an den Agent gesendet werden.',
+      forbidden: 'Dir fehlt die Berechtigung für diesen Scan.',
+      notFound: 'Maschine nicht gefunden.'
+    },
+    scanButton: {
+      start: 'Scan jetzt starten',
+      starting: 'Scan wird gestartet...',
+      disabled: 'Aktiver Scan läuft – bitte auf Abschluss warten.'
     },
     buttons: {
       download: 'Herunterladen',
@@ -777,12 +843,6 @@ const messages = {
         critical: 'Kritisch'
       }
     },
-    severity: {
-      critical: 'Kritisch',
-      high: 'Hoch',
-      medium: 'Mittel',
-      low: 'Niedrig'
-    },
     packageStatus: {
       securityUpdate: 'Sicherheitsupdate',
       updateAvailable: 'Update verfügbar',
@@ -790,93 +850,34 @@ const messages = {
     },
     handbook: {
       title: 'So funktionieren Scans',
-      subtitle: 'Der Agent führt alle 30 Minuten folgende Sicherheitsprüfungen durch',
       sections: {
         fileIntegrity: {
-          title: '1. File Integrity Monitoring',
-          description: 'Überwacht das gesamte Dateisystem auf unerwartete Änderungen. Die Severity wird automatisch nach Pfad klassifiziert: Systemkritische Dateien (z.B. /etc/) werden als HIGH eingestuft, Anwendungsdateien als MEDIUM, und Log-/Temp-/Docker-Dateien als LOW.',
-          descriptionWindows: 'Überwacht kritische Systemdateien auf unerwartete Änderungen. Die Severity wird automatisch nach Pfad klassifiziert: Systemkritische Dateien (z.B. System32\\config) werden als HIGH eingestuft, Program Files als MEDIUM, und Temp-/Log-Dateien als LOW.',
-          files: 'Überwachte Dateien:',
-          filesList: [
-            '/etc/passwd',
-            '/etc/shadow',
-            '/etc/sudoers',
-            '/etc/ssh/sshd_config',
-            '/etc/hosts',
-            '/etc/crontab',
-            '/root/.ssh/authorized_keys',
-            '/etc/pam.d/sshd',
-            '/etc/security/access.conf'
-          ]
+          title: '1. Dateiintegrität',
+          description: 'Meldet geänderte und neue Dateien in den Systemverzeichnissen als hoch. Änderungen durch Paketupdates werden erkannt, zusammengefasst und als niedrig gemeldet.',
+          descriptionWindows: 'Meldet geänderte und neue Dateien: hosts, Gruppenrichtlinien, geplante Aufgaben (ohne die von Microsoft) und den Autostart-Ordner.',
+          paths: 'Überwachte Pfade'
         },
-        configDrift: {
-          title: '2. Config Drift Detection',
-          description: 'Prüft sicherheitsrelevante Konfigurationen auf Abweichungen von Best Practices. Ein Drift wird als "medium" oder "critical" eingestuft.',
-          sshConfig: 'SSH-Konfiguration (/etc/ssh/sshd_config):',
-          expectations: [
-            { key: 'PermitRootLogin', value: 'erwartet: no' },
-            { key: 'PasswordAuthentication', value: 'erwartet: no' },
-            { key: 'PermitEmptyPasswords', value: 'erwartet: no' }
-          ]
+        sshConfig: {
+          title: '2. SSH-Konfiguration',
+          description: 'Geprüft wird die wirksame Konfiguration (sshd -T).',
+          descriptionWindows: 'Unter Windows nicht verfügbar.'
         },
-        authLogMonitoring: {
-          title: '3. Auth Log Monitoring',
-          description: 'Analysiert Authentifizierungs-Logs auf verdächtige Aktivitäten wie Brute-Force-Angriffe oder Root-Logins.',
-          descriptionWindows: 'Analysiert das Windows Security Event Log auf verdächtige Aktivitäten wie Brute-Force-Angriffe (Event ID 4625) und erfolgreiche Anmeldungen (Event ID 4624).',
-          failedLogins: 'Fehlgeschlagene Logins:',
-          failedAttempts: [
-            { range: '3-9 Versuche', severity: 'medium' },
-            { range: '10-49 Versuche', severity: 'high' },
-            { range: '50+ Versuche', severity: 'critical' }
-          ],
-          rootLogins: 'Root-Logins:',
-          rootLoginsDetail: 'Jeder erfolgreiche Root-Login wird als "medium" Event gemeldet.',
-          monitoredFiles: 'Überwachte Log-Dateien:',
-          monitoredSources: 'Überwachte Eventquellen',
-          logFiles: [
-            '/var/log/auth.log (Debian/Ubuntu)',
-            '/var/log/secure (RHEL/CentOS)'
-          ]
+        logins: {
+          title: '3. Login-Überwachung',
+          description: 'Liest das Journal des SSH-Dienstes, ersatzweise auth.log. Gezählt werden Fehlversuche einer Adresse innerhalb von 15 Minuten. Anmeldungen als root werden als mittel gemeldet.',
+          descriptionWindows: 'Liest das Sicherheitsprotokoll (Ereignisse 4625 und 4624). Gezählt werden Fehlversuche einer Adresse innerhalb von 15 Minuten. Anmeldungen als Administrator werden als mittel gemeldet.',
+          attemptsMedium: '5 bis 9 Fehlversuche',
+          attemptsHigh: '10 bis 49 Fehlversuche',
+          attemptsCritical: 'Ab 50 Fehlversuchen'
+        },
+        cve: {
+          title: '4. CVE-Abgleich',
+          description: 'Der Server gleicht die Quellpakete mit der OSV-Datenbank (api.osv.dev) ab, täglich und wenn sich Pakete ändern.',
+          coverage: 'Unterstützt werden Debian, Ubuntu, Alpine, Rocky Linux und AlmaLinux. Windows-Software wird nicht abgeglichen.'
         },
         scanInterval: {
           title: 'Scan-Intervall',
-          description: 'Alle Security-Checks werden automatisch vom Agent durchgeführt. Der erste Scan startet kurz nach der Agent-Verbindung.',
-          interval: 'alle 30 Minuten'
-        },
-        cveSync: {
-          title: '4. CVE Sync & Matching',
-          description: 'Der Server spiegelt CVE/OSV-Daten und gleicht sie mit installierten Paketen ab.',
-          automatic: 'Automatischer Trigger: alle 2 Stunden nach Serverstart (OSV-Batch, begrenzt auf erkannte Ökosysteme).',
-          manual: 'Manueller Trigger: Security → "CVE-Sync jetzt starten" stößt einen sofortigen Mirror an.',
-          apiHint: 'API: POST /api/security/cve (Status: GET /api/security/cve)'
-        },
-        cveCoverage: {
-          title: '5. CVE-Abdeckung sicherstellen',
-          description: 'So stellen Agent und Server sicher, dass alle CVEs über Subsysteme geprüft werden.',
-          bullets: {
-            serverMirror: 'Server spiegelt OSV-CVEs täglich (Debian, Alpine, npm, PyPI, Maven, NuGet, Go, crates.io, Packagist, RubyGems, OSS-Fuzz).',
-            agentPaths: 'Agent sendet installierte Pakete und optionale Scan-Pfade (Verzeichnisse, die auf verwundbare Binaries/Pakete geprüft wurden).',
-            serverMatching: 'Server führt das CVE-Matching zentral mit dem gespiegelten Datensatz und ecosystem-bewusster Versionslogik aus.',
-            operatorChecks: 'Operatoren sehen „Verzeichnisse, die auf CVEs geprüft wurden“ im Scan-Report und können CVE-Sync via POST /api/security/cve neu anstoßen.'
-          }
-        },
-        severityClassification: {
-          title: '6. Severity-Klassifizierung',
-          description: 'File-Integrity-Events werden automatisch nach Pfad klassifiziert, um Rauschen zu reduzieren und kritische Änderungen zu priorisieren.',
-          descriptionWindows: 'File-Integrity-Events werden automatisch nach Pfad klassifiziert, um Rauschen zu reduzieren und kritische Änderungen auf Windows-Systemen zu priorisieren.',
-          high: 'HIGH — Systemkritische Pfade',
-          highPaths: '/etc/, /root/.ssh/, /usr/bin/, /usr/sbin/, /sbin/, /bin/, /boot/, /lib/',
-          highPathsWindows: 'System32\\config\\, System32\\drivers\\etc\\, GroupPolicy\\, Windows\\System32\\',
-          medium: 'MEDIUM — Anwendungspfade',
-          mediumPaths: '/opt/, /srv/, /var/www/, /home/*/bin/ und andere Anwendungsverzeichnisse',
-          mediumPathsWindows: 'Program Files\\, Program Files (x86)\\, ProgramData\\, Users\\*\\AppData\\',
-          low: 'LOW — Logs & temporäre Dateien',
-          lowPaths: '*.log, /var/log/, /tmp/, /var/cache/, Docker-Overlay-Layer, PM2-Logs, Letsencrypt-Logs',
-          lowPathsWindows: '*.log, Windows\\Temp\\, Users\\*\\AppData\\Local\\Temp\\, Windows\\Logs\\',
-          ignored: 'IGNORIERT — Vollständig gefiltert',
-          ignoredPaths: 'PostgreSQL (pg_wal/, pg_xact/, base/), MySQL (*.ibd, ib_logfile*), Redis (/var/lib/redis/), Next.js (/.next/static/, /.next/cache/), Node.js (node_modules/.cache/, .npm/, .yarn/), Docker (/var/lib/docker/containers/), Paket-Caches (/var/lib/apt/, /var/lib/dpkg/, /var/cache/apt/), PM2-Logs, *.log-Dateien',
-          ignoredPathsWindows: 'Windows\\WinSxS\\, Windows\\SoftwareDistribution\\, $Recycle.Bin\\, System Volume Information\\, Next.js (.next\\static\\, .next\\cache\\), Node.js (node_modules\\.cache\\, .npm\\, .yarn\\), *.log-Dateien',
-          filterNote: 'Die Standardansicht blendet LOW-Events aus. Nutze die Filter-Buttons, um bei Bedarf alle Events anzuzeigen.'
+          description: 'Der Agent scannt alle 30 Minuten, das erste Mal kurz nach dem Verbinden. Anmeldungen überwacht er laufend.'
         }
       }
     },
@@ -896,6 +897,7 @@ const messages = {
       }
     },
     tooltips: {
+      vulnerabilities: 'Installierte Pakete mit bekannten CVEs.',
       fileIntegrity: 'Überwacht kritische Systemdateien auf der Maschine',
       configDrift: 'Prüft, ob Sicherheitskonfigurationen erwartungsgemäß sind',
       authMonitoring: 'Verfolgt verdächtige Authentifizierungsversuche',
@@ -908,6 +910,7 @@ const messages = {
       }
     },
     toasts: {
+      scanRunFailed: 'Scan fehlgeschlagen.',
       scanStarted: 'Scan gestartet! Pakete werden gleich aktualisiert.',
       scanCompleted: 'Scan abgeschlossen. Security-Daten werden aktualisiert.',
       scanFailed: 'Scan konnte nicht gestartet werden.',

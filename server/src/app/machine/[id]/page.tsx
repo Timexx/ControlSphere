@@ -31,6 +31,7 @@ import {
 } from 'lucide-react'
 import { formatDistanceToNow } from 'date-fns'
 import { de, enUS } from 'date-fns/locale'
+import type { SecuritySummary } from '@/components/SecurityChecks'
 import { useTranslations, useLocale } from 'next-intl'
 import { cn, formatBytes, formatUptime } from '@/lib/utils'
 import {
@@ -213,8 +214,9 @@ export default function MachinePage() {
     securityUpdates: number
     availableUpdates: number
     lastScanAt: string | null
-    vulnerabilities: { critical: number; high: number; medium: number; low: number; total: number }
-  }>({ openEvents: 0, highestSeverity: null, securityUpdates: 0, availableUpdates: 0, lastScanAt: null, vulnerabilities: { critical: 0, high: 0, medium: 0, low: 0, total: 0 } })
+    vulnerabilities: SecuritySummary['vulnerabilities']
+    securityStatus: SecuritySummary['securityStatus']
+  }>({ openEvents: 0, highestSeverity: null, securityUpdates: 0, availableUpdates: 0, lastScanAt: null, vulnerabilities: { critical: 0, high: 0, medium: 0, low: 0, unknown: 0, total: 0, unfixed: 0 }, securityStatus: 'unknown' })
   const [notesDraft, setNotesDraft] = useState('')
   const [notesDirty, setNotesDirty] = useState(false)
   const [notesSaving, setNotesSaving] = useState(false)
@@ -305,6 +307,8 @@ export default function MachinePage() {
           setReboot(null)
           void fetchMachine()
         }
+      } else if (data.type === 'vulnerabilities_updated') {
+        void fetchSecuritySummary()
       } else if (data.type === 'machine_heartbeat') {
         setMachine((prev) => prev && { ...prev, status: 'online', lastSeen: data.timestamp || new Date().toISOString() })
       } else if (data.type === 'machine_metrics') {
@@ -358,9 +362,28 @@ export default function MachinePage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [machine?.id, analyticsRange])
 
+  const fetchSecuritySummary = async () => {
+    try {
+      const res = await fetch(`/api/vms/${params.id}/security/summary`, { cache: 'no-store' })
+      if (!res.ok) return
+      const summary: SecuritySummary = await res.json()
+      setSecuritySummary({
+        openEvents: summary.openEvents,
+        highestSeverity: summary.highestSeverity,
+        securityUpdates: summary.lastScan?.securityUpdates ?? 0,
+        availableUpdates: summary.lastScan?.updates ?? 0,
+        lastScanAt: summary.lastScan?.createdAt ?? null,
+        vulnerabilities: summary.vulnerabilities,
+        securityStatus: summary.securityStatus
+      })
+    } catch (error) {
+      console.error('Failed to fetch security summary:', error)
+    }
+  }
+
   const fetchMachine = async () => {
     try {
-      const summaryRequest = fetch(`/api/vms/${params.id}/security/summary`).catch(() => null)
+      const summaryRequest = fetchSecuritySummary()
       const sessionRequest = fetch('/api/auth/session-time').catch(() => null)
       const res = await fetch(`/api/machines/${params.id}`)
       
@@ -378,30 +401,13 @@ export default function MachinePage() {
       setMachine(data.machine)
       setLoading(false)
       
-      const [summaryRes, sessionRes] = await Promise.all([summaryRequest, sessionRequest])
+      const [, sessionRes] = await Promise.all([summaryRequest, sessionRequest])
       
       if (sessionRes?.ok) {
         try {
           const sessionData = await sessionRes.json()
           if (sessionData.role) setUserRole(sessionData.role)
         } catch (_) {}
-      }
-
-      // Process security summary from parallel fetch
-      if (summaryRes && summaryRes.ok) {
-        try {
-          const summary = await summaryRes.json()
-          setSecuritySummary({
-            openEvents: summary.openEvents || 0,
-            highestSeverity: summary.highestSeverity ?? null,
-            securityUpdates: summary.lastScan?.securityUpdates ?? 0,
-            availableUpdates: summary.lastScan?.updates ?? 0,
-            lastScanAt: summary.lastScan?.createdAt ?? null,
-            vulnerabilities: summary.vulnerabilities
-          })
-        } catch (secError) {
-          console.error('Failed to parse security summary:', secError)
-        }
       }
     } catch (error) {
       console.error('Failed to fetch machine:', error)
@@ -761,7 +767,7 @@ export default function MachinePage() {
                   title={t('header.securityLink')}
                 >
                   <ShieldAlert className="h-3.5 w-3.5" />
-                  <span>{securitySummary.vulnerabilities.critical} Critical</span>
+                  <span>{securitySummary.vulnerabilities.critical} {t('security.severity.critical')}</span>
                 </a>
               )}
               {securitySummary.vulnerabilities.high > 0 && (
@@ -771,7 +777,7 @@ export default function MachinePage() {
                   title={t('header.securityLink')}
                 >
                   <ShieldAlert className="h-3.5 w-3.5" />
-                  <span>{securitySummary.vulnerabilities.high} High</span>
+                  <span>{securitySummary.vulnerabilities.high} {t('security.severity.high')}</span>
                 </a>
               )}
               {securitySummary.vulnerabilities.medium > 0 && (
@@ -780,7 +786,16 @@ export default function MachinePage() {
                   className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-amber-500 bg-amber-500/20 text-amber-200 text-xs font-semibold transition-colors hover:opacity-80"
                   title={t('header.securityLink')}
                 >
-                  <span>{securitySummary.vulnerabilities.medium} Medium</span>
+                  <span>{securitySummary.vulnerabilities.medium} {t('security.severity.medium')}</span>
+                </a>
+              )}
+              {securitySummary.vulnerabilities.unknown > 0 && (
+                <a
+                  href={`/security/${machine.id}`}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-slate-600 bg-slate-700/30 text-slate-300 text-xs font-semibold transition-colors hover:opacity-80"
+                  title={t('header.securityLink')}
+                >
+                  <span>{securitySummary.vulnerabilities.unknown} {t('security.severity.unknown')}</span>
                 </a>
               )}
               {/* Security Events Badge */}
@@ -1596,6 +1611,8 @@ export default function MachinePage() {
           {(() => {
             const hasAnyIssue = securitySummary.openEvents > 0 || securitySummary.vulnerabilities.total > 0 || securitySummary.securityUpdates > 0
             const isCritical = securitySummary.highestSeverity === 'critical' || securitySummary.highestSeverity === 'high' || securitySummary.vulnerabilities.critical > 0 || securitySummary.vulnerabilities.high > 0
+            // Without findings, green still needs every check to have looked
+            const notFullyChecked = !hasAnyIssue && securitySummary.securityStatus !== 'good'
             return (
               <Link
                 href={`/security/${machine.id}`}
@@ -1616,13 +1633,15 @@ export default function MachinePage() {
                         ? isCritical
                           ? "bg-rose-500/20 border border-rose-500/40"
                           : "bg-amber-500/20 border border-amber-500/40"
-                        : "bg-emerald-500/20 border border-emerald-500/40"
+                        : notFullyChecked
+                          ? "bg-slate-800/60 border border-slate-600"
+                          : "bg-emerald-500/20 border border-emerald-500/40"
                     )}>
                       <ShieldAlert className={cn(
                         "h-5 w-5",
                         hasAnyIssue
                           ? isCritical ? "text-rose-300" : "text-amber-300"
-                          : "text-emerald-300"
+                          : notFullyChecked ? "text-slate-300" : "text-emerald-300"
                       )} />
                     </div>
                     <div>
@@ -1632,7 +1651,7 @@ export default function MachinePage() {
                           ? securitySummary.openEvents > 0
                             ? t('security.open', { count: securitySummary.openEvents, severity: t(`security.severity.${securitySummary.highestSeverity || 'info'}`) })
                             : t('security.vulnerabilitiesFound')
-                          : t('security.safe')
+                          : notFullyChecked ? t('security.notFullyChecked') : t('security.safe')
                         }
                       </p>
                     </div>
@@ -1647,18 +1666,23 @@ export default function MachinePage() {
                     {securitySummary.vulnerabilities.critical > 0 && (
                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-rose-500 bg-rose-500/20 text-rose-200 text-[11px] font-semibold">
                         <ShieldAlert className="h-3 w-3" />
-                        {securitySummary.vulnerabilities.critical} Critical
+                        {securitySummary.vulnerabilities.critical} {t('security.severity.critical')}
                       </span>
                     )}
                     {securitySummary.vulnerabilities.high > 0 && (
                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-orange-500 bg-orange-500/20 text-orange-200 text-[11px] font-semibold">
                         <ShieldAlert className="h-3 w-3" />
-                        {securitySummary.vulnerabilities.high} High
+                        {securitySummary.vulnerabilities.high} {t('security.severity.high')}
                       </span>
                     )}
                     {securitySummary.vulnerabilities.medium > 0 && (
                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-amber-500 bg-amber-500/20 text-amber-200 text-[11px] font-semibold">
-                        {securitySummary.vulnerabilities.medium} Medium
+                        {securitySummary.vulnerabilities.medium} {t('security.severity.medium')}
+                      </span>
+                    )}
+                    {securitySummary.vulnerabilities.unknown > 0 && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-slate-600 bg-slate-700/30 text-slate-300 text-[11px] font-semibold">
+                        {securitySummary.vulnerabilities.unknown} {t('security.severity.unknown')}
                       </span>
                     )}
                     {securitySummary.openEvents > 0 && (
@@ -1671,7 +1695,7 @@ export default function MachinePage() {
                             : "border-amber-500 bg-amber-500/20 text-amber-200"
                       )}>
                         <ShieldAlert className="h-3 w-3" />
-                        {securitySummary.openEvents} Events
+                        {t('header.securityBadge', { count: securitySummary.openEvents })}
                       </span>
                     )}
                     {securitySummary.securityUpdates > 0 && (
