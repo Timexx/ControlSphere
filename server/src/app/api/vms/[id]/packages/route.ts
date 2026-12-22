@@ -2,6 +2,18 @@ import { NextRequest, NextResponse } from 'next/server'
 import { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/prisma'
 import { guardMachineAccess } from '@/lib/route-guards'
+import { escapeLike, parseLimit, parsePage, splitList } from '@/lib/pagination'
+
+const ALL_LIMIT = 10000
+const SEARCH_MAX = 100
+
+// Display order: security updates, updates, everything else. Sorting by the
+// status column itself would put update_available first.
+const STATUS_BLOCKS: Prisma.StringFilter<'VMPackage'>[] = [
+  { equals: 'security_update' },
+  { equals: 'update_available' },
+  { notIn: ['security_update', 'update_available'] },
+]
 
 export async function GET(
   request: NextRequest,
@@ -10,42 +22,73 @@ export async function GET(
   const { id: machineId } = await params
   const guard = await guardMachineAccess(machineId, 'read')
   if (!guard.ok) return guard.response
-  try {
-    const searchParams = request.nextUrl.searchParams
-    const status = searchParams.get('status') || undefined
-    const all = searchParams.get('all') === 'true'
-    const page = parseInt(searchParams.get('page') || '1', 10)
-    const pageSize = all ? 10000 : parseInt(searchParams.get('pageSize') || '10000', 10)
-    const skip = all ? 0 : (page - 1) * pageSize
 
-    const where: any = { machineId }
-    if (status) {
-      where.status = status
+  const searchParams = request.nextUrl.searchParams
+  const all = searchParams.get('all') === 'true'
+  const page = all ? 1 : parsePage(searchParams.get('page'), 1)
+  const pageSize = all ? ALL_LIMIT : parseLimit(searchParams.get('pageSize'), 100, 500)
+  if (page === null) return NextResponse.json({ error: 'Invalid page' }, { status: 400 })
+  if (pageSize === null) return NextResponse.json({ error: 'Invalid pageSize' }, { status: 400 })
+
+  const where: Prisma.VMPackageWhereInput = { machineId }
+  const status = splitList(searchParams.get('status'))
+  if (status.length) where.status = { in: status }
+  const q = searchParams.get('q')?.trim().slice(0, SEARCH_MAX)
+  if (q) {
+    const match = { contains: escapeLike(q), mode: 'insensitive' as const }
+    where.OR = [{ name: match }, { version: match }, { manager: match }, { status: match }]
+  }
+
+  try {
+    const [matching, overall] = await Promise.all([
+      prisma.vMPackage.groupBy({ by: ['status'], where, _count: { _all: true } }),
+      prisma.vMPackage.groupBy({ by: ['status'], where: { machineId }, _count: { _all: true } }),
+    ])
+
+    const blockSizes = [0, 0, 0]
+    for (const row of matching) {
+      const block = row.status === 'security_update' ? 0 : row.status === 'update_available' ? 1 : 2
+      blockSizes[block] += row._count._all
     }
 
-    const [packages, total, updateCount, securityCount] = await Promise.all([
-      prisma.vMPackage.findMany({
-        where,
-        orderBy: [{ status: 'desc' }, { name: 'asc' }],
-        skip,
-        take: pageSize
-      }),
-      prisma.vMPackage.count({ where }),
-      prisma.vMPackage.count({ where: { machineId, status: 'update_available' } }),
-      prisma.vMPackage.count({ where: { machineId, status: 'security_update' } })
-    ])
+    // Slice the requested page out of the three consecutive status blocks
+    let skip = (page - 1) * pageSize
+    let take = pageSize
+    const queries = []
+    for (let i = 0; i < STATUS_BLOCKS.length && take > 0; i++) {
+      if (skip >= blockSizes[i]) {
+        skip -= blockSizes[i]
+        continue
+      }
+      const count = Math.min(take, blockSizes[i] - skip)
+      queries.push(
+        prisma.vMPackage.findMany({
+          where: { AND: [where, { status: STATUS_BLOCKS[i] }] },
+          orderBy: [{ name: 'asc' }, { id: 'asc' }],
+          skip,
+          take: count,
+          select: { id: true, name: true, version: true, manager: true, status: true },
+        })
+      )
+      take -= count
+      skip = 0
+    }
+    const packages = (await Promise.all(queries)).flat()
+
+    const countOf = (status?: string) =>
+      overall.reduce((sum, row) => (status && row.status !== status ? sum : sum + row._count._all), 0)
 
     return NextResponse.json({
       packages,
       pagination: {
         page,
         pageSize,
-        total
+        total: blockSizes[0] + blockSizes[1] + blockSizes[2]
       },
       counts: {
-        total,
-        updateAvailable: updateCount,
-        securityUpdates: securityCount
+        total: countOf(),
+        updateAvailable: countOf('update_available'),
+        securityUpdates: countOf('security_update')
       }
     })
   } catch (error) {

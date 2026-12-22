@@ -300,7 +300,7 @@ export default function SystemUpdateDialog({
   const fetchPackages = async () => {
     setLoading(true)
     try {
-      const res = await fetch(`/api/vms/${machineId}/packages`)
+      const res = await fetch(`/api/vms/${machineId}/packages?all=true&status=security_update,update_available`)
       const data = await res.json()
       const updatable = (data.packages || []).filter(
         (p: VMPackage) => p.status === 'update_available' || p.status === 'security_update'

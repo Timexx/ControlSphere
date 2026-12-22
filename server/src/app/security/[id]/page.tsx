@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import Link from 'next/link'
 import { useParams } from 'next/navigation'
 import { useTranslations, useLocale } from 'next-intl'
@@ -49,7 +49,39 @@ type EventGroup = {
   count: number
   latestCreatedAt: string
   latestStatus: string
-  allEvents: SecurityEvent[]
+}
+
+type GroupEntry = {
+  events: SecurityEvent[]
+  nextCursor: string | null
+  loading: boolean
+}
+
+type PackageCounts = {
+  total: number
+  updateAvailable: number
+  securityUpdates: number
+}
+
+type VulnerabilityState = {
+  items: VulnerabilityRow[]
+  nextCursor: string | null
+  total: number
+  counts: { critical: number; high: number; medium: number; low: number }
+}
+
+const PACKAGE_PAGE_SIZE = 100
+const LIVE_RELOAD_INTERVAL_MS = 2000
+
+function groupKey(type: string, severity: string, messagePrefix: string) {
+  return `${type}::${severity}::${messagePrefix}`
+}
+
+async function fetchJson(url: string) {
+  const res = await fetch(url, { cache: 'no-store' })
+  const data = await res.json()
+  if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`)
+  return data
 }
 
 type AuditLog = {
@@ -168,37 +200,6 @@ function parseIsWindows(osInfoRaw: string | null | undefined): boolean {
   }
 }
 
-function groupEvents(events: SecurityEvent[]): EventGroup[] {
-  const map = new Map<string, EventGroup>()
-  for (const evt of events) {
-    const prefix = evt.message.split(':')[0].trim()
-    const key = `${evt.type}::${evt.severity}::${prefix}`
-    const existing = map.get(key)
-    if (existing) {
-      existing.count++
-      existing.allEvents.push(evt)
-      if (evt.createdAt > existing.latestCreatedAt) {
-        existing.latestCreatedAt = evt.createdAt
-        existing.latestStatus = evt.status
-      }
-    } else {
-      map.set(key, {
-        key,
-        type: evt.type,
-        severity: evt.severity,
-        messagePrefix: prefix,
-        count: 1,
-        latestCreatedAt: evt.createdAt,
-        latestStatus: evt.status,
-        allEvents: [evt],
-      })
-    }
-  }
-  return [...map.values()].sort((a, b) =>
-    b.latestCreatedAt.localeCompare(a.latestCreatedAt)
-  )
-}
-
 export default function VMSecurityDetailPage() {
   const params = useParams()
   const machineId = params?.id as string
@@ -207,13 +208,24 @@ export default function VMSecurityDetailPage() {
   const dateLocale = locale === 'de' ? de : enUS
   const [loading, setLoading] = useState(true)
   const [packageLoading, setPackageLoading] = useState(true)
-  const [events, setEvents] = useState<SecurityEvent[]>([])
+  const [groups, setGroups] = useState<EventGroup[]>([])
+  const [groupEntries, setGroupEntries] = useState<Record<string, GroupEntry>>({})
+  const [summaryHighest, setSummaryHighest] = useState<string | null>(null)
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([])
   const [packages, setPackages] = useState<PackageRow[]>([])
   const [packageQuery, setPackageQuery] = useState('')
+  const [packageTotal, setPackageTotal] = useState(0)
+  const [packageCounts, setPackageCounts] = useState<PackageCounts>({ total: 0, updateAvailable: 0, securityUpdates: 0 })
+  const [packagesLoadingMore, setPackagesLoadingMore] = useState(false)
   const [ports, setPorts] = useState<PortEntry[]>([])
   const [portsExpanded, setPortsExpanded] = useState(false)
-  const [vulnerabilities, setVulnerabilities] = useState<VulnerabilityRow[]>([])
+  const [vulnerabilities, setVulnerabilities] = useState<VulnerabilityState>({
+    items: [],
+    nextCursor: null,
+    total: 0,
+    counts: { critical: 0, high: 0, medium: 0, low: 0 }
+  })
+  const [vulnerabilitiesLoadingMore, setVulnerabilitiesLoadingMore] = useState(false)
   const [vulnerabilitiesExpanded, setVulnerabilitiesExpanded] = useState(true)
   const [scanProgress, setScanProgress] = useState<{ progress: number; phase: string; etaSeconds: number | null; startedAt: string | null } | null>(null)
   const [scanReportExpanded, setScanReportExpanded] = useState(false)
@@ -232,6 +244,12 @@ export default function VMSecurityDetailPage() {
   const [etaCountdown, setEtaCountdown] = useState<number | null>(null)
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set())
   const [expandedAllGroups, setExpandedAllGroups] = useState<Set<string>>(new Set())
+  // Sequence numbers so that late responses never overwrite newer ones
+  const requestSeq = useRef({ security: 0, groups: 0, events: 0, summary: 0, vulnerabilities: 0, packages: 0 })
+  const packageQueryRef = useRef('')
+  const packagePageRef = useRef(1)
+  const liveReloadTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const lastLiveReload = useRef(0)
 
   // Derived: detect OS and get OS-appropriate handbook content
   const isWindows = useMemo(() => parseIsWindows(meta.osInfo), [meta.osInfo])
@@ -278,6 +296,163 @@ export default function VMSecurityDetailPage() {
     setToasts((prev) => prev.filter((t) => t.id !== id))
   }, [])
 
+  const loadSecurity = useCallback(async () => {
+    const seq = ++requestSeq.current.security
+    try {
+      const data = await fetchJson(`/api/vms/${machineId}/security`)
+      if (seq !== requestSeq.current.security) return
+      setAuditLogs(data.auditLogs || [])
+      setPorts(data.ports || [])
+      setMeta({
+        openEvents: data.openEvents || 0,
+        lastScan: data.lastScan?.createdAt || null,
+        lastScanSummary: parseScanSummary(data.lastScan?.summary),
+        hostname: data.machine?.hostname,
+        osInfo: data.machine?.osInfo || null
+      })
+      if (data.scanProgress) {
+        setScanProgress({
+          progress: data.scanProgress.progress ?? 0,
+          phase: data.scanProgress.phase ?? 'running',
+          etaSeconds: data.scanProgress.etaSeconds ?? null,
+          startedAt: data.scanProgress.startedAt ?? null
+        })
+      } else {
+        setScanProgress(null)
+      }
+      setScanFallbackStart(null)
+    } catch (error) {
+      console.error('Failed to fetch security detail', error)
+    }
+  }, [machineId])
+
+  const loadGroups = useCallback(async () => {
+    const seq = ++requestSeq.current.groups
+    try {
+      const data = await fetchJson(`/api/vms/${machineId}/security/events/groups`)
+      if (seq !== requestSeq.current.groups) return
+      setGroups(
+        (data.groups as Omit<EventGroup, 'key'>[]).map((g) => ({
+          ...g,
+          key: groupKey(g.type, g.severity, g.messagePrefix)
+        }))
+      )
+    } catch (error) {
+      console.error('Failed to fetch security event groups', error)
+    }
+  }, [machineId])
+
+  const loadGroupEvents = useCallback(async (group: EventGroup, cursor?: string) => {
+    const seq = requestSeq.current.events
+    const query = new URLSearchParams({
+      type: group.type,
+      severity: group.severity,
+      prefix: group.messagePrefix,
+      limit: '50'
+    })
+    if (cursor) query.set('cursor', cursor)
+
+    const patch = (update: (entry: GroupEntry) => GroupEntry) => {
+      if (seq !== requestSeq.current.events) return
+      setGroupEntries((prev) => ({
+        ...prev,
+        [group.key]: update(prev[group.key] ?? { events: [], nextCursor: null, loading: false })
+      }))
+    }
+
+    patch((entry) => ({ ...entry, loading: true }))
+    try {
+      const data = await fetchJson(`/api/vms/${machineId}/security/events?${query}`)
+      const loaded: SecurityEvent[] = data.events || []
+      patch((entry) => {
+        const known = new Set((cursor ? entry.events : loaded).map((e) => e.id))
+        const events = cursor
+          ? [...entry.events, ...loaded.filter((e) => !known.has(e.id))]
+          : [...entry.events.filter((e) => !known.has(e.id)), ...loaded]
+        return { events, nextCursor: data.nextCursor ?? null, loading: false }
+      })
+    } catch (error) {
+      console.error('Failed to fetch security events', error)
+      patch((entry) => ({ ...entry, loading: false }))
+    }
+  }, [machineId])
+
+  const discardGroupEvents = useCallback(() => {
+    requestSeq.current.events++
+    setGroupEntries({})
+    setExpandedGroups(new Set())
+    setExpandedAllGroups(new Set())
+  }, [])
+
+  const loadSummary = useCallback(async () => {
+    const seq = ++requestSeq.current.summary
+    try {
+      const data = await fetchJson(`/api/vms/${machineId}/security/summary`)
+      if (seq !== requestSeq.current.summary) return
+      setSummaryHighest(data.highestSeverity ?? null)
+      setMeta((prev) => ({ ...prev, openEvents: data.openEvents || 0 }))
+    } catch (error) {
+      console.error('Failed to fetch security summary', error)
+    }
+  }, [machineId])
+
+  const loadVulnerabilities = useCallback(async (cursor?: string) => {
+    const seq = ++requestSeq.current.vulnerabilities
+    setVulnerabilitiesLoadingMore(Boolean(cursor))
+    try {
+      const query = cursor ? `?${new URLSearchParams({ cursor })}` : ''
+      const data = await fetchJson(`/api/vms/${machineId}/vulnerabilities${query}`)
+      if (seq !== requestSeq.current.vulnerabilities) return
+      setVulnerabilities((prev) => ({
+        items: cursor ? [...prev.items, ...data.vulnerabilities] : data.vulnerabilities,
+        nextCursor: data.nextCursor,
+        total: data.total,
+        counts: data.counts
+      }))
+    } catch (error) {
+      console.error('Failed to fetch vulnerabilities', error)
+    } finally {
+      if (seq === requestSeq.current.vulnerabilities) setVulnerabilitiesLoadingMore(false)
+    }
+  }, [machineId])
+
+  const loadPackages = useCallback(async (page: number) => {
+    const seq = ++requestSeq.current.packages
+    setPackagesLoadingMore(page > 1)
+    try {
+      const query = new URLSearchParams({ page: String(page), pageSize: String(PACKAGE_PAGE_SIZE) })
+      if (packageQueryRef.current) query.set('q', packageQueryRef.current)
+      const data = await fetchJson(`/api/vms/${machineId}/packages?${query}`)
+      if (seq !== requestSeq.current.packages) return
+      packagePageRef.current = page
+      setPackages((prev) => {
+        if (page === 1) return data.packages
+        const known = new Set(prev.map((p) => p.id))
+        return [...prev, ...(data.packages as PackageRow[]).filter((p) => !known.has(p.id))]
+      })
+      setPackageTotal(data.pagination.total)
+      setPackageCounts(data.counts)
+    } catch (error) {
+      console.error('Failed to fetch packages', error)
+    } finally {
+      if (seq === requestSeq.current.packages) {
+        setPackageLoading(false)
+        setPackagesLoadingMore(false)
+      }
+    }
+  }, [machineId])
+
+  // Server-side package search, debounced
+  useEffect(() => {
+    const query = packageQuery.trim()
+    if (!machineId || query === packageQueryRef.current) return
+    const timer = setTimeout(() => {
+      packageQueryRef.current = query
+      loadPackages(1)
+    }, 300)
+    return () => clearTimeout(timer)
+  }, [packageQuery, machineId, loadPackages])
+
   const refreshAllData = useCallback(async (options?: { showLoading?: boolean }) => {
     if (!machineId) return
 
@@ -286,79 +461,32 @@ export default function VMSecurityDetailPage() {
       setPackageLoading(true)
     }
 
-    try {
-      const [securityRes, packagesRes] = await Promise.all([
-        fetch(`/api/vms/${machineId}/security`, { cache: 'no-store' }),
-        fetch(`/api/vms/${machineId}/packages`, { cache: 'no-store' })
-      ])
+    discardGroupEvents()
+    await Promise.all([
+      loadSecurity().finally(() => setLoading(false)),
+      loadGroups(),
+      loadSummary(),
+      loadVulnerabilities(),
+      loadPackages(1)
+    ])
+  }, [machineId, discardGroupEvents, loadSecurity, loadGroups, loadSummary, loadVulnerabilities, loadPackages])
 
-      let securityData: any = null
-      let packagesData: any = null
+  // Bundles bursts of live events into at most one reload per interval
+  const scheduleLiveReload = useCallback(() => {
+    if (liveReloadTimer.current) return
+    const delay = Math.max(0, lastLiveReload.current + LIVE_RELOAD_INTERVAL_MS - Date.now())
+    liveReloadTimer.current = setTimeout(() => {
+      liveReloadTimer.current = null
+      lastLiveReload.current = Date.now()
+      loadGroups()
+      loadSummary()
+    }, delay)
+  }, [loadGroups, loadSummary])
 
-      try {
-        securityData = await securityRes.json()
-      } catch (err) {
-        console.error('Failed to parse security data', err)
-      }
-
-      try {
-        packagesData = await packagesRes.json()
-      } catch (err) {
-        console.error('Failed to parse package data', err)
-      }
-
-      if (securityRes.ok && securityData) {
-        setEvents(securityData.events || [])
-        setExpandedGroups(new Set())
-        setExpandedAllGroups(new Set())
-        setAuditLogs(securityData.auditLogs || [])
-        setPorts(securityData.ports || [])
-        setVulnerabilities(
-          (securityData.vulnerabilities || []).map((vuln: any) => ({
-            id: vuln.id,
-            cveId: vuln.cve?.id || vuln.cveId || 'unknown',
-            severity: (vuln.cve?.severity || vuln.severity || 'unknown').toLowerCase(),
-            description: vuln.cve?.description || vuln.description || null,
-            packageName: vuln.package?.name || vuln.packageName || 'unknown package',
-            packageVersion: vuln.package?.version || vuln.packageVersion || '',
-            score: vuln.cve?.score ?? vuln.score ?? null,
-            createdAt: vuln.createdAt
-          }))
-        )
-        setMeta({
-          openEvents: securityData.openEvents || 0,
-          lastScan: securityData.lastScan?.createdAt || null,
-          lastScanSummary: parseScanSummary(securityData.lastScan?.summary),
-          hostname: securityData.machine?.hostname,
-          osInfo: securityData.machine?.osInfo || null
-        })
-        if (securityData.scanProgress) {
-          setScanProgress({
-            progress: securityData.scanProgress.progress ?? 0,
-            phase: securityData.scanProgress.phase ?? 'running',
-            etaSeconds: securityData.scanProgress.etaSeconds ?? null,
-            startedAt: securityData.scanProgress.startedAt ?? null
-          })
-          setScanFallbackStart(null)
-        } else {
-          setScanProgress(null)
-          setScanFallbackStart(null)
-        }
-      } else {
-        console.error('Failed to fetch security detail', securityData?.error)
-        setVulnerabilities([])
-      }
-
-      if (packagesRes.ok && packagesData) {
-        setPackages(packagesData.packages || [])
-      } else {
-        console.error('Failed to fetch packages', packagesData?.error)
-      }
-    } catch (error) {
-      console.error('Failed to refresh security data', error)
-    } finally {
-      setLoading(false)
-      setPackageLoading(false)
+  useEffect(() => {
+    return () => {
+      if (liveReloadTimer.current) clearTimeout(liveReloadTimer.current)
+      liveReloadTimer.current = null
     }
   }, [machineId])
 
@@ -378,23 +506,19 @@ export default function VMSecurityDetailPage() {
           try {
             const data = JSON.parse(event.data)
             
-            // Handle new security events - check for duplicates by ID
             if (data.type === 'security_event' && data.machineId === machineId) {
-              setEvents(prev => {
-                const existingIndex = prev.findIndex(e => e.id === data.event.id)
-                if (existingIndex >= 0) {
-                  // Update existing event instead of adding duplicate
-                  const updated = [...prev]
-                  updated[existingIndex] = data.event
-                  return updated
-                }
-                // New event - add to front and increment counter
-                setMeta(m => ({
-                  ...m,
-                  openEvents: m.openEvents + 1
-                }))
-                return [data.event, ...prev]
+              const live: SecurityEvent = data.event
+              const key = groupKey(live.type, live.severity, live.message.split(':')[0].trim())
+              setGroupEntries(prev => {
+                const entry = prev[key]
+                if (!entry) return prev
+                const known = entry.events.some(e => e.id === live.id)
+                const events = known
+                  ? entry.events.map(e => (e.id === live.id ? live : e))
+                  : [live, ...entry.events]
+                return { ...prev, [key]: { ...entry, events } }
               })
+              scheduleLiveReload()
             }
             
             // Handle new audit logs - check for duplicates by ID
@@ -458,7 +582,7 @@ export default function VMSecurityDetailPage() {
         ws.close()
       }
     }
-  }, [machineId, refreshAllData, pushToast, t])
+  }, [machineId, refreshAllData, scheduleLiveReload, pushToast, t])
 
   useEffect(() => {
     if (!machineId) return
@@ -467,54 +591,47 @@ export default function VMSecurityDetailPage() {
 
   const highestSeverity = useMemo(() => {
     const order = ['info', 'low', 'medium', 'high', 'critical']
-    let current = 'info'
-    const consider = (severity: string) => {
-      const normalized = severity?.toLowerCase?.() || 'info'
-      if (order.indexOf(normalized) > order.indexOf(current)) {
-        current = normalized
+    // Low-severity events must not influence the severity badge.
+    let current = summaryHighest && summaryHighest !== 'low' && order.includes(summaryHighest) ? summaryHighest : 'info'
+    for (const severity of ['low', 'medium', 'high', 'critical'] as const) {
+      if (vulnerabilities.counts[severity] > 0 && order.indexOf(severity) > order.indexOf(current)) {
+        current = severity
       }
     }
-    // Only count events that are still active (open or acknowledged).
-    // Resolved events and low-severity events must not influence the severity badge.
-    for (const evt of events.filter((e) => (e.status === 'open' || e.status === 'ack') && e.severity !== 'low')) {
-      consider(evt.severity)
-    }
-    for (const vuln of vulnerabilities) consider(vuln.severity)
     return current
-  }, [events, vulnerabilities])
-
-  const vulnerabilityCounts = useMemo(() => {
-    const critical = vulnerabilities.filter((v) => v.severity === 'critical').length
-    const high = vulnerabilities.filter((v) => v.severity === 'high').length
-    const medium = vulnerabilities.filter((v) => v.severity === 'medium').length
-    return { critical, high, medium, total: vulnerabilities.length }
-  }, [vulnerabilities])
-
-  // Group events and apply severity filter on group level
-  const groupedEvents = useMemo(() => groupEvents(events), [events])
+  }, [summaryHighest, vulnerabilities.counts])
 
   const filteredGroups = useMemo(() => {
-    if (severityFilter === 'all') return groupedEvents
+    if (severityFilter === 'all') return groups
     if (severityFilter === 'high-only') {
-      return groupedEvents.filter((g) => g.severity === 'high' || g.severity === 'critical')
+      return groups.filter((g) => g.severity === 'high' || g.severity === 'critical')
     }
     // 'important' = high + medium + critical (hide low)
-    return groupedEvents.filter((g) => g.severity !== 'low')
-  }, [groupedEvents, severityFilter])
+    return groups.filter((g) => g.severity !== 'low')
+  }, [groups, severityFilter])
 
   // Count of hidden low-severity events (by group)
   const hiddenLowCount = useMemo(() => {
-    return groupedEvents.filter((g) => g.severity === 'low').reduce((s, g) => s + g.count, 0)
-  }, [groupedEvents])
+    return groups.filter((g) => g.severity === 'low').reduce((s, g) => s + g.count, 0)
+  }, [groups])
 
-  const downloadPackagesCSV = () => {
+  const downloadPackagesCSV = async () => {
+    let allPackages: PackageRow[]
+    try {
+      allPackages = (await fetchJson(`/api/vms/${machineId}/packages?all=true`)).packages
+    } catch (error) {
+      console.error('Failed to fetch packages for CSV export', error)
+      pushToast(locale === 'de' ? 'CSV-Export fehlgeschlagen.' : 'CSV export failed.', 'error')
+      return
+    }
+
     const timestamp = new Date().toISOString().replace('T', ' ').substring(0, 19)
     const user = 'VMMaintainer' // Could be made dynamic if user auth is available
     
     const headers = ['Package Name', 'Version', 'Status', 'Manager', 'Timestamp', 'User']
     const csvContent = [
       headers.join(','),
-      ...packages.map(pkg => [
+      ...allPackages.map(pkg => [
         `"${pkg.name}"`,
         `"${pkg.version}"`,
         `"${pkg.status}"`,
@@ -615,12 +732,10 @@ export default function VMSecurityDetailPage() {
       const data = await res.json()
       
       if (res.ok) {
-        // Update local state - mark all events as resolved
-        setEvents(prev => prev.map(evt => ({
-          ...evt,
-          status: evt.status === 'open' || evt.status === 'ack' ? 'resolved' : evt.status
-        })))
         setMeta(prev => ({ ...prev, openEvents: 0 }))
+        discardGroupEvents()
+        loadGroups()
+        loadSummary()
       } else {
         console.error('Failed to resolve events:', data.error)
       }
@@ -630,33 +745,6 @@ export default function VMSecurityDetailPage() {
       setResolving(false)
     }
   }
-
-  const filteredPackages = useMemo(() => {
-    let filtered = packages
-    if (packageQuery.trim()) {
-      const q = packageQuery.toLowerCase()
-      filtered = packages.filter(
-        (pkg) =>
-          pkg.name.toLowerCase().includes(q) ||
-          pkg.version.toLowerCase().includes(q) ||
-          (pkg.manager || '').toLowerCase().includes(q) ||
-          pkg.status.toLowerCase().includes(q)
-      )
-    }
-    
-    // Sortiere: Pakete mit Problemen oben, aktuelle Pakete unten
-    return filtered.sort((a, b) => {
-      const priorityOrder = ['security_update', 'update_available', 'current']
-      const aPriority = priorityOrder.indexOf(a.status)
-      const bPriority = priorityOrder.indexOf(b.status)
-      
-      // Wenn Status nicht in der Liste ist, behandle als 'current' (niedrigste Priorität)
-      const aIndex = aPriority === -1 ? 2 : aPriority
-      const bIndex = bPriority === -1 ? 2 : bPriority
-      
-      return aIndex - bIndex
-    })
-  }, [packages, packageQuery])
 
   const nextScanTime = useMemo(() => {
     if (!meta.lastScan) return null
@@ -853,30 +941,30 @@ export default function VMSecurityDetailPage() {
               </ExpandableSectionCard>
 
               <ExpandableSectionCard
-                title={`${locale === 'de' ? 'Schwachstellen' : 'Vulnerabilities'} (${vulnerabilities.length})`}
+                title={`${locale === 'de' ? 'Schwachstellen' : 'Vulnerabilities'} (${vulnerabilities.total})`}
                 icon={<ShieldAlert className="h-4 w-4" />}
                 helper={locale === 'de' ? 'Abgeglichene CVEs gegen installierte Pakete.' : 'Matched CVEs against installed packages.'}
                 expanded={vulnerabilitiesExpanded}
                 onToggle={() => setVulnerabilitiesExpanded(!vulnerabilitiesExpanded)}
-                badge={vulnerabilities.length > 0 ? (
+                badge={vulnerabilities.total > 0 ? (
                   <span className="ml-1 inline-flex items-center justify-center rounded-full bg-rose-600 text-white text-[10px] font-bold leading-none px-2 py-0.5">
-                    {vulnerabilities.length}
+                    {vulnerabilities.total}
                   </span>
                 ) : null}
                 actionButton={
-                  vulnerabilities.length > 0 ? (
+                  vulnerabilities.total > 0 ? (
                     <div className="flex items-center gap-2 text-[11px] uppercase tracking-[0.14em] text-slate-200 pointer-events-none">
                       <span className="px-2 py-1 rounded border border-rose-500/60 bg-rose-500/10">
-                        {locale === 'de' ? 'Kritisch' : 'Critical'}: {vulnerabilityCounts.critical}
+                        {locale === 'de' ? 'Kritisch' : 'Critical'}: {vulnerabilities.counts.critical}
                       </span>
                       <span className="px-2 py-1 rounded border border-amber-500/60 bg-amber-500/10">
-                        High: {vulnerabilityCounts.high}
+                        High: {vulnerabilities.counts.high}
                       </span>
                     </div>
                   ) : null
                 }
               >
-                {vulnerabilities.length === 0 ? (
+                {vulnerabilities.items.length === 0 ? (
                   <EmptyHint
                     text={locale === 'de' ? 'Keine CVEs gefunden.' : 'No CVEs detected.'}
                     detail={locale === 'de' ? 'Sobald Pakete mit bekannten CVEs erkannt werden, erscheinen sie hier.' : 'Once packages match known CVEs they will show up here.'}
@@ -884,7 +972,7 @@ export default function VMSecurityDetailPage() {
                 ) : (
                   <div className="space-y-3">
                     <div className="space-y-2 max-h-[360px] overflow-auto pr-1">
-                      {vulnerabilities.map((vuln) => (
+                      {vulnerabilities.items.map((vuln) => (
                         <div
                           key={vuln.id}
                           className="rounded-lg border border-slate-800 bg-[#0C121A]/80 p-3"
@@ -920,6 +1008,13 @@ export default function VMSecurityDetailPage() {
                           </div>
                         </div>
                       ))}
+                      {vulnerabilities.nextCursor && (
+                        <LoadMoreButton
+                          loading={vulnerabilitiesLoadingMore}
+                          locale={locale}
+                          onClick={() => loadVulnerabilities(vulnerabilities.nextCursor ?? undefined)}
+                        />
+                      )}
                     </div>
                   </div>
                 )}
@@ -960,7 +1055,7 @@ export default function VMSecurityDetailPage() {
                   </div>
                 }
               >
-                {events.length === 0 ? (
+                {groups.length === 0 ? (
                   <EmptyHint
                     text={t('emptyStates.events.hint')}
                     detail={t('emptyStates.events.detail')}
@@ -1006,12 +1101,18 @@ export default function VMSecurityDetailPage() {
                         {filteredGroups.map((group) => {
                           const isExpanded = expandedGroups.has(group.key)
                           const isResolved = group.latestStatus === 'resolved'
-                          const toggleExpand = () => setExpandedGroups(prev => {
-                            const next = new Set(prev)
-                            if (next.has(group.key)) next.delete(group.key)
-                            else next.add(group.key)
-                            return next
-                          })
+                          const entry = groupEntries[group.key]
+                          const toggleExpand = () => {
+                            if (!isExpanded && !entry?.loading && !entry?.events.length) {
+                              loadGroupEvents(group)
+                            }
+                            setExpandedGroups(prev => {
+                              const next = new Set(prev)
+                              if (next.has(group.key)) next.delete(group.key)
+                              else next.add(group.key)
+                              return next
+                            })
+                          }
                           return (
                             <div
                               key={group.key}
@@ -1054,12 +1155,12 @@ export default function VMSecurityDetailPage() {
                                 )}
                               </div>
                               {/* Expanded events */}
-                              {isExpanded && group.allEvents.length > 0 && (
+                              {isExpanded && entry && (
                                 <div className="border-t border-slate-800/60 divide-y divide-slate-800/40">
                                   {(() => {
                                     const showAll = expandedAllGroups.has(group.key)
-                                    const visible = showAll ? group.allEvents : group.allEvents.slice(0, 3)
-                                    const remaining = group.allEvents.length - 3
+                                    const visible = showAll ? entry.events : entry.events.slice(0, 3)
+                                    const remaining = group.count - 3
                                     return (
                                       <>
                                         {visible.map((evt) => (
@@ -1072,7 +1173,12 @@ export default function VMSecurityDetailPage() {
                                             </p>
                                           </div>
                                         ))}
-                                        {!showAll && remaining > 0 && (
+                                        {entry.loading && entry.events.length === 0 && (
+                                          <p className="px-3 py-2 pl-11 text-xs text-slate-500">
+                                            {locale === 'de' ? 'Lädt…' : 'Loading…'}
+                                          </p>
+                                        )}
+                                        {!showAll && remaining > 0 && entry.events.length > 0 && (
                                           <div className="px-3 py-2 pl-11">
                                             <button
                                               onClick={() => setExpandedAllGroups(prev => {
@@ -1086,7 +1192,16 @@ export default function VMSecurityDetailPage() {
                                             </button>
                                           </div>
                                         )}
-                                        {showAll && group.allEvents.length > 3 && (
+                                        {showAll && entry.nextCursor && (
+                                          <div className="px-3 py-2 pl-11">
+                                            <LoadMoreButton
+                                              loading={entry.loading}
+                                              locale={locale}
+                                              onClick={() => loadGroupEvents(group, entry.nextCursor ?? undefined)}
+                                            />
+                                          </div>
+                                        )}
+                                        {showAll && entry.events.length > 3 && (
                                           <div className="px-3 py-2 pl-11">
                                             <button
                                               onClick={() => setExpandedAllGroups(prev => {
@@ -1195,15 +1310,15 @@ export default function VMSecurityDetailPage() {
         )}
 
         <ExpandableSectionCard
-          title={`${t('sections.packages')}${packages.length > 0 ? ` (${packages.length})` : ''}`}
+          title={`${t('sections.packages')}${packageCounts.total > 0 ? ` (${packageCounts.total})` : ''}`}
           icon={<PackageSearch className="h-4 w-4" />}
           expanded={packagesExpanded}
           onToggle={() => setPackagesExpanded(!packagesExpanded)}
           badge={
-            packages.length > 0 && packages.some((p) => p.status === 'update_available' || p.status === 'security_update')
+            packageCounts.updateAvailable + packageCounts.securityUpdates > 0
               ? (
                 <span className="ml-1 inline-flex items-center justify-center rounded-full bg-rose-600 text-white text-[10px] font-bold leading-none px-2 py-0.5">
-                  {packages.filter((p) => p.status === 'update_available' || p.status === 'security_update').length}
+                  {packageCounts.updateAvailable + packageCounts.securityUpdates}
                 </span>
               )
               : null
@@ -1211,7 +1326,7 @@ export default function VMSecurityDetailPage() {
         >
           {packageLoading ? (
             <div className="text-sm text-slate-400">{t('emptyStates.packages.hint')}</div>
-          ) : packages.length === 0 ? (
+          ) : packageCounts.total === 0 ? (
             <EmptyHint
               text={t('emptyStates.packages.hint')}
               detail={t('emptyStates.packages.detail')}
@@ -1228,7 +1343,7 @@ export default function VMSecurityDetailPage() {
                     className="w-full rounded-lg border border-slate-700 bg-[#0d141d] px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
                   />
                   <div className="text-xs text-slate-400 min-w-[120px] text-right">
-                    {filteredPackages.length}/{packages.length} {locale === 'de' ? 'Pakete' : 'packages'}
+                    {packageTotal}/{packageCounts.total} {locale === 'de' ? 'Pakete' : 'packages'}
                   </div>
                 </div>
                 <button
@@ -1241,7 +1356,7 @@ export default function VMSecurityDetailPage() {
                 </button>
               </div>
               <div className="max-h-[80vh] overflow-auto space-y-2 pr-1">
-                {filteredPackages.map((pkg) => (
+                {packages.map((pkg) => (
                   <div
                     key={pkg.id}
                     className="rounded-lg border border-slate-800 bg-[#0C121A]/80 p-3"
@@ -1258,6 +1373,13 @@ export default function VMSecurityDetailPage() {
                     {pkg.status === 'security_update' && <PackageActionHint pkg={pkg} t={t} locale={locale} />}
                   </div>
                 ))}
+                {packages.length < packageTotal && (
+                  <LoadMoreButton
+                    loading={packagesLoadingMore}
+                    locale={locale}
+                    onClick={() => loadPackages(packagePageRef.current + 1)}
+                  />
+                )}
               </div>
             </div>
           )}
@@ -1570,6 +1692,18 @@ function getVulnerabilityLink(cveId: string) {
   return cveId.toUpperCase().startsWith('CVE-')
     ? `https://nvd.nist.gov/vuln/detail/${cveId}`
     : `https://osv.dev/vulnerability/${cveId}`
+}
+
+function LoadMoreButton({ loading, locale, onClick }: { loading: boolean; locale: string; onClick: () => void }) {
+  return (
+    <button
+      onClick={onClick}
+      disabled={loading}
+      className="text-xs text-cyan-400 hover:text-cyan-200 transition-colors underline underline-offset-2 disabled:opacity-50"
+    >
+      {loading ? (locale === 'de' ? 'Lädt…' : 'Loading…') : (locale === 'de' ? 'Mehr laden' : 'Load more')}
+    </button>
+  )
 }
 
 function SectionCard({

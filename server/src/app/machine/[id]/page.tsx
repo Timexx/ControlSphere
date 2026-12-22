@@ -415,11 +415,9 @@ export default function MachinePage() {
 
   const fetchMachine = async () => {
     try {
-      const [res, secRes, sessionRes] = await Promise.all([
-        fetch(`/api/machines/${params.id}`),
-        fetch(`/api/vms/${params.id}/security`).catch(() => null),
-        fetch('/api/auth/session-time').catch(() => null)
-      ])
+      const summaryRequest = fetch(`/api/vms/${params.id}/security/summary`).catch(() => null)
+      const sessionRequest = fetch('/api/auth/session-time').catch(() => null)
+      const res = await fetch(`/api/machines/${params.id}`)
       
       // Check if unauthorized (expired cookie)
       if (res.status === 401) {
@@ -433,12 +431,9 @@ export default function MachinePage() {
       }
       const data = await res.json()
       setMachine(data.machine)
+      setLoading(false)
       
-      // DEBUG: Check if disks data is present
-      if (data.machine?.metrics?.[0]) {
-        console.log('🔍 Latest metric disks:', data.machine.metrics[0].disks)
-        console.log('📊 Full metric:', data.machine.metrics[0])
-      }
+      const [summaryRes, sessionRes] = await Promise.all([summaryRequest, sessionRequest])
       
       if (sessionRes?.ok) {
         try {
@@ -448,46 +443,16 @@ export default function MachinePage() {
       }
 
       // Process security summary from parallel fetch
-      if (secRes && secRes.ok) {
+      if (summaryRes && summaryRes.ok) {
         try {
-          const secData = await secRes.json()
-          const openEvents = secData.openEvents || 0
-          const events = secData.events || []
-          const vulnerabilities = secData.vulnerabilities || []
-          const severityOrder = ['info', 'low', 'medium', 'high', 'critical']
-          let highestSeverity = 'info'
-          for (const evt of events) {
-            if (evt.status === 'open' || evt.status === 'ack') {
-              if (severityOrder.indexOf(evt.severity) > severityOrder.indexOf(highestSeverity)) {
-                highestSeverity = evt.severity
-              }
-            }
-          }
-          // Compute vulnerability breakdown
-          const vulnCounts = { critical: 0, high: 0, medium: 0, low: 0, total: vulnerabilities.length }
-          for (const v of vulnerabilities) {
-            const sev = (v.cve?.severity || '').toLowerCase()
-            if (sev === 'critical') vulnCounts.critical++
-            else if (sev === 'high') vulnCounts.high++
-            else if (sev === 'medium') vulnCounts.medium++
-            else vulnCounts.low++
-          }
-          // Count update packages from lastScan summary
-          const scanSummary = secData.lastScan?.summary
-          let securityUpdates = 0
-          let availableUpdates = 0
-          if (scanSummary) {
-            const parsed = typeof scanSummary === 'string' ? JSON.parse(scanSummary) : scanSummary
-            securityUpdates = parsed?.securityUpdates ?? 0
-            availableUpdates = parsed?.updates ?? 0
-          }
+          const summary = await summaryRes.json()
           setSecuritySummary({
-            openEvents,
-            highestSeverity: openEvents > 0 ? highestSeverity : null,
-            securityUpdates,
-            availableUpdates,
-            lastScanAt: secData.lastScan?.createdAt ?? null,
-            vulnerabilities: vulnCounts
+            openEvents: summary.openEvents || 0,
+            highestSeverity: summary.highestSeverity ?? null,
+            securityUpdates: summary.lastScan?.securityUpdates ?? 0,
+            availableUpdates: summary.lastScan?.updates ?? 0,
+            lastScanAt: summary.lastScan?.createdAt ?? null,
+            vulnerabilities: summary.vulnerabilities
           })
         } catch (secError) {
           console.error('Failed to parse security summary:', secError)

@@ -22,11 +22,7 @@ export async function GET(
       return NextResponse.json({ error: 'Machine not found' }, { status: 404 })
     }
 
-    const [events, openEventCount, auditLogs, lastScan, ports, vulnerabilities] = await Promise.all([
-      prisma.securityEvent.findMany({
-        where: { machineId: id },
-        orderBy: { createdAt: 'desc' },
-      }),
+    const [openEventCount, auditLogs, lastScan, ports] = await Promise.all([
       prisma.securityEvent.count({
         where: { machineId: id, status: { in: ['open', 'ack'] } },
       }),
@@ -42,14 +38,6 @@ export async function GET(
       prisma.port.findMany({
         where: { machineId: id },
         orderBy: { port: 'asc' }
-      }),
-      prisma.vulnerabilityMatch.findMany({
-        where: { machineId: id },
-        orderBy: { createdAt: 'desc' },
-        include: {
-          cve: true,
-          package: true
-        }
       })
     ])
 
@@ -72,11 +60,9 @@ export async function GET(
     return NextResponse.json({
       machine,
       openEvents: openEventCount,
-      events,
       auditLogs,
       lastScan,
       ports,
-      vulnerabilities,
       scanProgress
     })
   } catch (error) {
@@ -84,10 +70,8 @@ export async function GET(
       return NextResponse.json({
         machine: { id, hostname: null },
         openEvents: 0,
-        events: [],
         auditLogs: [],
         lastScan: null,
-        vulnerabilities: [],
         scanProgress: null,
         warning: `Database error (${error.code})`
       }, { status: 500 })
