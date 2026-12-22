@@ -245,6 +245,7 @@ model AuditLog {
   @@index([machineId, createdAt])
   @@index([action])
   @@index([eventType])
+  @@index([createdAt])
 }
 
 model VMPackage {
@@ -333,6 +334,7 @@ model SecurityEvent {
   severity   String   @default("medium")
   message    String   @db.Text
   data       String?  @db.Text
+  fingerprint String? // Stable key to recognise a finding again: "<type>:<path>"
   status     String   @default("open") // open, ack, resolved
   resolvedAt DateTime?
   resolvedBy String?
@@ -345,6 +347,8 @@ model SecurityEvent {
   @@index([machineId, status])
   @@index([machineId, createdAt])
   @@index([policyId])
+  @@index([machineId, fingerprint])
+  @@index([machineId, status, severity])
 }
 
 model Cve {
@@ -375,6 +379,7 @@ model VulnerabilityMatch {
 
   @@unique([cveId, packageId])
   @@index([machineId])
+  @@index([packageId])
 }
 
 model CveMirrorState {
