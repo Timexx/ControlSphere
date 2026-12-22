@@ -1,7 +1,11 @@
 const remote = {
   terminal: {
-    title: 'Remote terminal',
-    close: 'Close',
+    update: {
+      running: 'Update running',
+      done: 'Update finished',
+      failed: 'Update failed',
+      unknown: 'State unknown',
+    },
     connecting: 'Connecting…',
     connected: 'Connected',
     waiting: 'Connection to the machine lost, waiting for it to come back…',

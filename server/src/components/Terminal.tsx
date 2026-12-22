@@ -1,22 +1,25 @@
 'use client'
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslations } from 'next-intl'
-import { X } from 'lucide-react'
 import Button from '@/components/ui/Button'
-import IconButton from '@/components/ui/IconButton'
-import StatusDot from '@/components/ui/StatusDot'
+import type { TabStatus } from '@/components/terminal/TabStrip'
+import UpdateBar from '@/components/terminal/UpdateBar'
+import type { UpdateRun } from '@/components/terminal/update-run'
 import type { Terminal as XTerm } from '@xterm/xterm'
 import type { FitAddon } from '@xterm/addon-fit'
 import { newRequestId } from '@/lib/request-id'
 
 interface TerminalProps {
+  tabId: string
   machineId: string
-  hostname: string
   socket: WebSocket | null
-  /** Buttons for the position, shown in the header */
-  controls?: ReactNode
-  onClose: () => void
+  /** Shows the output of this update instead of a shell. Without it a shell starts, in the same window. */
+  update?: UpdateRun
+  onStatus: (tabId: string, status: TabStatus) => void
+  onCancelUpdate: () => void
+  /** Go on with a shell after an update */
+  onContinue: () => void
   /** Asks for the password again, resolves true once confirmed */
   onAuthorize: () => Promise<boolean>
 }
@@ -66,6 +69,12 @@ const PHASE_DOT = {
   disconnected: 'crit',
 } as const satisfies Record<Phase, string>
 
+const updateTone = ({ state, exitCode }: UpdateRun): TabStatus['tone'] =>
+  state === 'running' || state === 'cancelling' ? 'busy'
+  : state === 'unknown' ? 'warn'
+  : state === 'finished' && exitCode === 0 ? 'ok'
+  : 'crit'
+
 const THEME = {
   background: '#0b0c0e',
   foreground: '#d4d4d4',
@@ -87,6 +96,8 @@ const THEME = {
   brightCyan: '#29b8db',
   brightWhite: '#e5e5e5',
 }
+
+const hasContent = ({ buffer: { active } }: XTerm) => active.cursorX > 0 || active.cursorY > 0
 
 function send(socket: WebSocket, message: Record<string, unknown>): void {
   if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message))
@@ -117,7 +128,9 @@ function closeWhenCreated(socket: WebSocket, machineId: string, requestId: strin
   socket.addEventListener('message', handle)
 }
 
-export default function Terminal({ machineId, hostname, socket, controls, onClose, onAuthorize }: TerminalProps) {
+export default function Terminal({
+  tabId, machineId, socket, update, onStatus, onCancelUpdate, onContinue, onAuthorize,
+}: TerminalProps) {
   const t = useTranslations('remote.terminal')
   const tError = useTranslations('remote.error')
 
@@ -194,6 +207,8 @@ export default function Terminal({ machineId, hostname, socket, controls, onClos
       // Undo modes a full-screen program may have left behind, without clearing the content
       if (term.buffer.active.type === 'alternate') term.write('\x1b[?1049l')
       term.write('\x1b[!p\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?2004l\r\n\r\n')
+    } else if (hasContent(term)) {
+      term.write('\x1b[!p\r\n') // after an update
     }
     attemptedRef.current = true
 
@@ -392,10 +407,19 @@ export default function Terminal({ machineId, hostname, socket, controls, onClos
     }
   }, [socket, machineId, fail, setStatus, syncSize])
 
-  // First session: as soon as both xterm and the socket are there. Later ones only on request.
+  const log = update?.log
   useEffect(() => {
-    if (ready && !attemptedRef.current) connect()
-  }, [ready, socket, socketOpen, connect])
+    const term = termRef.current
+    if (!ready || !term || !log) return
+    if (hasContent(term)) term.write('\x1b[!p\r\n') // after an earlier update
+    return log.attach((text) => term.write(text))
+  }, [ready, log])
+
+  // First session: as soon as both xterm and the socket are there. Later ones only on request.
+  const isShell = !update
+  useEffect(() => {
+    if (ready && isShell && !attemptedRef.current) connect()
+  }, [ready, isShell, socket, socketOpen, connect])
 
   useEffect(() => {
     if (!notice) return
@@ -425,6 +449,15 @@ export default function Terminal({ machineId, hostname, socket, controls, onClos
   const stopped = phase === 'ended' || phase === 'disconnected'
   const loadFailed = reason?.type === 'loadFailed'
 
+  const tone = update ? updateTone(update) : PHASE_DOT[phase]
+  const statusText = update ? t(`update.${tone === 'busy' ? 'running' : tone === 'ok' ? 'done' : tone === 'warn' ? 'unknown' : 'failed'}`) : t(phase)
+  useEffect(() => onStatus(tabId, { tone, text: statusText }), [onStatus, tabId, tone, statusText])
+
+  const hint = update ? null
+    : notice ? errorText(notice)
+    : phase === 'connecting' || phase === 'waiting' ? t(phase)
+    : null
+
   const signIn = async () => {
     if (!(await onAuthorize())) return
     setAuthOffered(false)
@@ -433,22 +466,20 @@ export default function Terminal({ machineId, hostname, socket, controls, onClos
 
   return (
     <>
-      <header className="flex items-center gap-2.5 border-b border-edge py-2 pl-[18px] pr-2">
-        <StatusDot tone={PHASE_DOT[phase]} />
-        <b className="shrink-0 font-medium">{hostname}</b>
-        <p aria-live="polite" className="min-w-0 flex-1 truncate text-side text-mut">
-          {t(phase)}
-          {notice && <span className="ml-2 text-warn">{errorText(notice)}</span>}
-        </p>
-        {controls}
-        <IconButton label={t('close')} icon={X} onClick={onClose} />
-      </header>
-
-      <div className="min-h-0 flex-1 px-4 py-3">
+      <div className="relative min-h-0 flex-1 px-4 py-3">
         <div ref={containerRef} className="h-full w-full" />
+        <p
+          role="status"
+          className="pointer-events-none absolute bottom-3 right-4 max-w-[calc(100%-32px)] rounded-control bg-up2 px-3 py-1.5 text-side text-ink empty:hidden"
+        >
+          {hint}
+        </p>
       </div>
 
-      {stopped && reason && (
+      {update && !loadFailed && (
+        <UpdateBar run={update} connected={socketOpen} errorText={errorText} onCancel={onCancelUpdate} onContinue={onContinue} />
+      )}
+      {(isShell || loadFailed) && stopped && reason && (
         <div role="status" className="flex flex-wrap items-center justify-between gap-3 border-t border-edge bg-up px-[18px] py-3">
           <div className="min-w-0 text-body">
             <p>

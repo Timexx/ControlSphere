@@ -5,6 +5,7 @@ import { Clock, Heart, Info, Package, Server, ShieldCheck, TerminalSquare } from
 import { useTranslations } from 'next-intl'
 import { useRealtime, useRealtimeMessages } from '@/components/RealtimeProvider'
 import { useStepUp } from '@/components/StepUpProvider'
+import { useTerminal } from '@/components/terminal/TerminalProvider'
 import { useToast } from '@/components/ui/Toast'
 import { criticalReason, isCriticalCommand } from '@/lib/critical-commands'
 import { newRequestId } from '@/lib/request-id'
@@ -17,7 +18,7 @@ const AGENT_UPDATE_SILENT_MS = 7 * 60_000
 /** Which updates to install: security updates, all, or one package */
 export type UpdateTarget = 'security' | 'all' | { id: string; name: string }
 
-export type RunKind = 'command' | 'packages' | 'agent'
+export type RunKind = 'command' | 'agent'
 
 export interface Run {
   commandId: string
@@ -29,7 +30,6 @@ export interface Run {
 type Payload =
   | { type: 'execute_command'; command: string }
   | { type: 'update_agent' }
-  | { type: 'update_packages'; packages: string[] | 'all' }
 
 interface Active extends Run {
   payload: Payload
@@ -50,6 +50,8 @@ export function useMachineCommands({ machineId, hostname, restartPending }: Opti
   const toast = useToast()
   const { socket } = useRealtime()
   const { confirm } = useStepUp()
+  const { startUpdate, isUpdating } = useTerminal()
+  const updating = isUpdating(machineId)
   const [run, setRun] = useState<Run | null>(null)
   const [running, setRunning] = useState(false)
   const [preparing, setPreparing] = useState(false)
@@ -84,7 +86,7 @@ export function useMachineCommands({ machineId, hostname, restartPending }: Opti
 
   const send = useCallback((payload: Payload, kind: RunKind, label: string, retried = false) => {
     if (!connected()) return
-    const commandId = newRequestId(kind === 'command' ? 'cmd' : kind === 'agent' ? 'upd' : 'pkg')
+    const commandId = newRequestId(kind === 'command' ? 'cmd' : 'upd')
     active.current = { commandId, kind, label, payload, retried }
     setRun({ commandId, kind, label })
     setRunning(true)
@@ -174,22 +176,21 @@ export function useMachineCommands({ machineId, hostname, restartPending }: Opti
       return
     }
     const label = typeof target === 'object' ? target.name : t(`update.${target}`, { count: ids.length })
-    if (!(await confirm(updateConfirmation(label)))) return
+    if (!(await confirm(updateConfirmation(label))) || !connected()) return
     // "all" is a full upgrade, which may also install new dependencies
-    send({ type: 'update_packages', packages: target === 'all' ? 'all' : ids }, 'packages', label)
-  }), [exclusively, connected, machineId, confirm, updateConfirmation, send, toast, t])
+    startUpdate({ id: machineId, hostname }, label, target === 'all' ? 'all' : ids)
+  }), [exclusively, connected, machineId, hostname, confirm, updateConfirmation, startUpdate, toast, t])
 
   const installUpdates = useCallback(() => installPackages('security'), [installPackages])
 
   const askAgain = useCallback(async (previous: Active) => {
     const { payload, kind, label } = previous
     const confirmation =
-      payload.type === 'update_packages' ? updateConfirmation(label)
-      : payload.type === 'execute_command'
+      payload.type === 'execute_command'
         ? payload.command === 'reboot' ? restartConfirmation() : commandConfirmation(payload.command)
         : null
     if (confirmation && await confirm(confirmation)) send(payload, kind, label, true)
-  }, [confirm, send, updateConfirmation, restartConfirmation, commandConfirmation])
+  }, [confirm, send, restartConfirmation, commandConfirmation])
 
   useRealtimeMessages((data) => {
     if (data.type === 'machine_status_changed') {
@@ -207,11 +208,6 @@ export function useMachineCommands({ machineId, hostname, restartPending }: Opti
     setRunning(false)
     if (refused && data.code === 'step_up_required' && !own.retried) {
       void askAgain(own)
-      return
-    }
-    // Also after a failure: some packages may have been installed
-    if (own.kind === 'packages' && !refused && socketRef.current?.readyState === WebSocket.OPEN) {
-      socketRef.current.send(JSON.stringify({ type: 'trigger_scan', machineId }))
     }
   }, () => {
     // The end of the run may have been missed; better than blocking every action for good
@@ -225,7 +221,8 @@ export function useMachineCommands({ machineId, hostname, restartPending }: Opti
     socket,
     run,
     running,
-    busy: running || preparing,
+    updating,
+    busy: running || preparing || updating,
     reboot,
     execute,
     restart,

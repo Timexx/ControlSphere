@@ -77,10 +77,10 @@ function MachineView({ machine, summary, latestAgentVersion, update }: ViewProps
   const online = machine.status === 'online'
   const rebooting = commands.reboot !== null
   const isWindows = parseOsInfo(machine.osInfo).distro.toLowerCase().includes('windows')
-  const updating = commands.running && commands.run?.kind === 'packages'
+  const { updating } = commands
   const agentOutdated = isAgentOutdated(machine.agentVersion, latestAgentVersion)
 
-  // Progress of an update belongs on screen without being asked for
+  // Progress of an agent update belongs on screen without being asked for
   const { run } = commands
   useEffect(() => {
     if (run && run.kind !== 'command') setCommandOpen(true)
@@ -114,6 +114,7 @@ function MachineView({ machine, summary, latestAgentVersion, update }: ViewProps
             online={online}
             rebooting={rebooting}
             busy={commands.busy}
+            updating={updating}
             securityUpdates={summary?.securityUpdates ?? null}
             restartPending={restartPending}
             isWindows={isWindows}

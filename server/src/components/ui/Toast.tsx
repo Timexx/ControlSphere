@@ -56,7 +56,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       <div
         role="status"
         aria-live="polite"
-        className="pointer-events-none fixed inset-x-4 bottom-[calc(80px+env(safe-area-inset-bottom))] z-[80] flex justify-center min-[600px]:bottom-[22px]"
+        className="pointer-events-none fixed inset-x-4 bottom-[calc(80px+env(safe-area-inset-bottom))] z-[80] flex justify-center min-[600px]:bottom-[calc(22px+var(--dock-b,0px))]"
       >
         {item && (
           <div
@@ -65,7 +65,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             onMouseLeave={() => setHovered(false)}
             onFocus={() => setFocused(true)}
             onBlur={() => setFocused(false)}
-            className="pointer-events-auto flex w-full items-center gap-3.5 rounded-[14px] bg-btn px-4 py-3 text-[14.5px] text-onbtn min-[600px]:w-auto"
+            className="pointer-events-auto flex w-full items-center gap-3.5 rounded-[14px] bg-btn px-4 py-3 text-[14.5px] text-onbtn shadow-[0_0_0_1px_rgba(255,255,255,0.16)] min-[600px]:w-auto"
           >
             {Icon && <Icon size={18} className="flex-none" aria-hidden />}
             <span className="min-w-0 flex-1 break-words">{item.text}</span>

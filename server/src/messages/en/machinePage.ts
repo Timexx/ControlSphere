@@ -29,6 +29,7 @@ const machinePage = {
   },
   actions: {
     install: '{count, plural, one {Install # update} other {Install # updates}}',
+    showUpdate: 'Show update',
     restartNow: 'Restart now',
     terminal: 'Terminal',
     command: 'Command',

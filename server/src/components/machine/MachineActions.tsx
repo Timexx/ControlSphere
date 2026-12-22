@@ -13,6 +13,7 @@ interface Props {
   online: boolean
   rebooting: boolean
   busy: boolean
+  updating: boolean
   /** null: unknown */
   securityUpdates: number | null
   restartPending: boolean
@@ -32,14 +33,20 @@ const other = 'h-11 flex-1 whitespace-nowrap min-[600px]:h-[42px] min-[600px]:fl
 
 export default function MachineActions(props: Props) {
   const t = useTranslations('machinePage.actions')
-  const { openTerminal } = useTerminal()
-  const { online, rebooting, busy, securityUpdates, restartPending, isWindows } = props
+  const { openTerminal, showUpdate } = useTerminal()
+  const { online, rebooting, busy, updating, securityUpdates, restartPending, isWindows } = props
   const unavailable = !online || rebooting
-  const install = !isWindows && securityUpdates !== null && securityUpdates > 0
-  const restartFirst = !install && restartPending && !rebooting
+  const target = { id: props.machineId, hostname: props.hostname }
+  const install = !updating && !isWindows && securityUpdates !== null && securityUpdates > 0
+  const restartFirst = !updating && !install && restartPending && !rebooting
 
   return (
     <div className="mb-5 flex flex-wrap items-center gap-2">
+      {updating && (
+        <Button variant="primary" icon={TerminalSquare} className={main} onClick={() => showUpdate(target)}>
+          {t('showUpdate')}
+        </Button>
+      )}
       {online && install && (
         <Button variant="primary" icon={Download} className={main} disabled={busy || rebooting} onClick={props.onInstallUpdates}>
           {t('install', { count: securityUpdates })}
@@ -54,7 +61,7 @@ export default function MachineActions(props: Props) {
         icon={TerminalSquare}
         className={other}
         disabled={unavailable}
-        onClick={() => openTerminal({ id: props.machineId, hostname: props.hostname })}
+        onClick={() => openTerminal(target)}
       >
         {t('terminal')}
       </Button>
