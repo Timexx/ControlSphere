@@ -88,6 +88,7 @@ type updateMarker struct {
 	CommandID   string    `json:"commandId"`
 	FromVersion string    `json:"fromVersion"`
 	ToVersion   string    `json:"toVersion"`
+	SHA256      string    `json:"sha256,omitempty"` // of the verified download
 	Attempts    int       `json:"attempts"`
 	State       string    `json:"state"` // "pending" | "rolled_back"
 	Error       string    `json:"error,omitempty"`
@@ -245,6 +246,7 @@ func (a *Agent) handleUpdateAgent(payload UpdateAgentPayload) {
 		CommandID:   payload.CommandID,
 		FromVersion: Version,
 		ToVersion:   payload.Version,
+		SHA256:      payload.SHA256,
 		State:       "pending",
 		StartedAt:   time.Now().UTC(),
 	}
@@ -492,6 +494,9 @@ func (a *Agent) onRegistered() {
 	case startupAwaitConfirm:
 		output = fmt.Sprintf("✅ Update erfolgreich: %s → %s\n", p.marker.FromVersion, p.marker.ToVersion)
 		log.Printf("✅ Update to %s confirmed", Version)
+		if err := acceptUpdatedFile(filepath.Join(filepath.Dir(p.paths.marker), integrityBaselineFile), p.paths.exe, p.marker.SHA256); err != nil {
+			log.Printf("⚠️ The updated agent will be reported as a modified file: %v", err)
+		}
 	case startupReportFailure:
 		output = fmt.Sprintf("↩️ Update fehlgeschlagen und zurückgerollt auf %s: %s\n", Version, p.marker.Error)
 		exitCode = 1

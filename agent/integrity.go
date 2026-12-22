@@ -51,7 +51,9 @@ type integrityBaseline struct {
 	Files map[string]fileHashEntry `json:"files"`
 }
 
-func integrityBaselinePath() string { return filepath.Join(markerDir(), "integrity.json") }
+const integrityBaselineFile = "integrity.json"
+
+func integrityBaselinePath() string { return filepath.Join(markerDir(), integrityBaselineFile) }
 
 // loadIntegrityBaseline returns nil if there is none yet.
 func loadIntegrityBaseline(path string) (*integrityBaseline, error) {
@@ -75,6 +77,31 @@ func (b *integrityBaseline) save(path string) error {
 		return err
 	}
 	return platform.WriteFileAtomic(path, data)
+}
+
+// acceptUpdatedFile makes a file that the agent has replaced itself part of the
+// baseline, but only if it is exactly the verified download.
+func acceptUpdatedFile(baselinePath, file, sha256 string) error {
+	b, err := loadIntegrityBaseline(baselinePath)
+	if err != nil || b == nil {
+		return err
+	}
+	if _, watched := b.Files[file]; !watched {
+		return nil
+	}
+	info, err := os.Stat(file)
+	if err != nil {
+		return err
+	}
+	hash, err := computeFileHash(file)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(hash, sha256) {
+		return errors.New("it does not match the verified download")
+	}
+	b.Files[file] = fileHashEntry{Size: info.Size(), ModTime: info.ModTime(), Hash: hash, HashedAt: integrityNow()}
+	return b.save(baselinePath)
 }
 
 // covered reports whether the baseline would have contained the file.

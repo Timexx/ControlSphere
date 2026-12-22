@@ -223,3 +223,40 @@ func TestIntegritySkipDirs(t *testing.T) {
 		t.Fatalf("expected b and the critical file once each, got %v", paths)
 	}
 }
+
+// The agent replaces its own binary, which is no reason for an alarm. Anything
+// but the verified download still is.
+func TestIntegrityAcceptsOnlyTheVerifiedUpdate(t *testing.T) {
+	for name, tampered := range map[string]bool{"update": false, "tampered": true} {
+		t.Run(name, func(t *testing.T) {
+			p := testPaths(t)
+			writeFile(t, p.exe, "old")
+			roots := []string{filepath.Dir(p.exe)}
+			baseline := filepath.Join(filepath.Dir(p.marker), integrityBaselineFile)
+			none := func() *platform.PackageFiles { return nil }
+			if err := compareIntegrity([]string{p.exe}, roots, nil, none).next.save(baseline); err != nil {
+				t.Fatal(err)
+			}
+
+			writeFile(t, p.exe, "new version")
+			sha, err := computeFileHash(p.exe)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tampered {
+				writeFile(t, p.exe, "new version with a surprise")
+			}
+			a := &Agent{pending: &pendingUpdate{paths: p, action: startupAwaitConfirm, marker: &updateMarker{SHA256: sha}}}
+			a.onRegistered()
+
+			old, err := loadIntegrityBaseline(baseline)
+			if err != nil {
+				t.Fatal(err)
+			}
+			findings := compareIntegrity([]string{p.exe}, roots, old, none).findings
+			if (len(findings) == 1) != tampered {
+				t.Fatalf("findings: %+v", findings)
+			}
+		})
+	}
+}
