@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -32,13 +33,44 @@ type LinuxPlatform struct {
 // ---------- linuxTerminal wraps a PTY file descriptor ----------
 
 type linuxTerminal struct {
-	ptmx *os.File
-	cmd  *exec.Cmd
+	ptmx      *os.File
+	cmd       *exec.Cmd
+	exited    chan struct{}
+	closeOnce sync.Once
 }
 
 func (t *linuxTerminal) Read(p []byte) (int, error)  { return t.ptmx.Read(p) }
-func (t *linuxTerminal) Write(p []byte) (int, error)  { return t.ptmx.Write(p) }
-func (t *linuxTerminal) Close() error                  { return t.ptmx.Close() }
+func (t *linuxTerminal) Write(p []byte) (int, error) { return t.ptmx.Write(p) }
+
+func (t *linuxTerminal) Wait() int {
+	<-t.exited
+	return exitCode(t.cmd.ProcessState)
+}
+
+// Close hangs up like a closed terminal window: the shell passes SIGHUP on to
+// its jobs. What is left of the shell after 3 seconds is killed.
+func (t *linuxTerminal) Close() error {
+	t.closeOnce.Do(func() {
+		pid := t.cmd.Process.Pid // session and process group leader
+		select {
+		case <-t.exited:
+		default:
+			syscall.Kill(-pid, syscall.SIGHUP)
+			go func() {
+				select {
+				case <-t.exited:
+				case <-time.After(3 * time.Second):
+					syscall.Kill(-pid, syscall.SIGKILL)
+				}
+			}()
+		}
+		// Not waited for: a read on a blocking descriptor ends only when
+		// the last process has let go of the terminal.
+		go t.ptmx.Close()
+	})
+	return nil
+}
+
 func (t *linuxTerminal) Resize(cols, rows int) error {
 	ws := &pty.Winsize{
 		Rows: uint16(rows),
@@ -58,8 +90,9 @@ func (p *LinuxPlatform) SpawnTerminal() (Terminal, error) {
 	cmd.Env = append(os.Environ(),
 		"TERM=xterm-256color",
 		"BASH_SILENCE_DEPRECATION_WARNING=1",
-		"LC_ALL=en_US.UTF-8",
-		"LANG=en_US.UTF-8",
+		// Unlike en_US.UTF-8 this one exists everywhere
+		"LC_ALL=C.UTF-8",
+		"LANG=C.UTF-8",
 	)
 	ptmx, err := pty.Start(cmd)
 	if err != nil {
@@ -68,22 +101,45 @@ func (p *LinuxPlatform) SpawnTerminal() (Terminal, error) {
 	// Set initial size
 	ws := &pty.Winsize{Rows: 24, Cols: 80}
 	pty.Setsize(ptmx, ws)
-	return &linuxTerminal{ptmx: ptmx, cmd: cmd}, nil
+	t := &linuxTerminal{ptmx: ptmx, cmd: cmd, exited: make(chan struct{})}
+	go func() {
+		cmd.Wait()
+		close(t.exited)
+	}()
+	return t, nil
 }
 
 func (p *LinuxPlatform) ShellCommand() []string {
 	return []string{"/bin/bash", "-c"}
 }
 
-func (p *LinuxPlatform) DangerousCommands() []string {
-	return []string{
-		"reboot",
-		"shutdown",
-		"systemctl reboot",
-		"systemctl poweroff",
-		"shutdown -r",
-		"shutdown -h",
+func (p *LinuxPlatform) PrepareCommand(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+}
+
+func (p *LinuxPlatform) TerminateCommand(cmd *exec.Cmd, grace time.Duration) {
+	group := -cmd.Process.Pid
+	syscall.Kill(group, syscall.SIGTERM)
+	for deadline := time.Now().Add(grace); time.Now().Before(deadline); {
+		if syscall.Kill(group, 0) == syscall.ESRCH {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
+	syscall.Kill(group, syscall.SIGKILL)
+}
+
+func (p *LinuxPlatform) ExitCode(state *os.ProcessState) int { return exitCode(state) }
+
+// exitCode follows the shell convention of 128 + signal number.
+func exitCode(state *os.ProcessState) int {
+	if state == nil {
+		return 1
+	}
+	if ws, ok := state.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return 128 + int(ws.Signal())
+	}
+	return state.ExitCode()
 }
 
 func (p *LinuxPlatform) GetOSInfo() OSInfo {

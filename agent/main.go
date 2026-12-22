@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -15,7 +16,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"regexp"
@@ -56,6 +56,11 @@ type RegisterMessage struct {
 	Platform     string `json:"platform"`
 	AgentVersion string `json:"agentVersion"`
 	Arch         string `json:"arch"`
+
+	// What survived a reconnect, and which optional messages are understood
+	Features        []string `json:"features"`
+	Terminals       []string `json:"terminals"`
+	RunningCommands []string `json:"runningCommands"`
 }
 
 // HeartbeatMessage is sent periodically with metrics and port data
@@ -81,6 +86,7 @@ type CommandResponseMessage struct {
 	Output    string `json:"output"`
 	ExitCode  int    `json:"exitCode"`
 	Completed bool   `json:"completed"`
+	Reason    string `json:"reason,omitempty"` // why it did not end by itself
 }
 
 // Message is the generic incoming message from server
@@ -88,6 +94,7 @@ type Message struct {
 	Type      string          `json:"type"`
 	Data      json.RawMessage `json:"data,omitempty"`
 	MachineID string          `json:"machineId,omitempty"`
+	Error     string          `json:"error,omitempty"`
 }
 
 // Type aliases — canonical definitions live in the platform package.
@@ -117,6 +124,8 @@ type Port = platform.Port
 type ExecuteCommandData struct {
 	CommandID string `json:"commandId"`
 	Command   string `json:"command"`
+
+	TimeoutSeconds int `json:"timeoutSeconds,omitempty"`
 }
 
 type SpawnShellData struct {
@@ -144,25 +153,13 @@ type TerminalResizeData struct {
 	Rows      int    `json:"rows"`
 }
 
-type CommandOutputData struct {
-	CommandID string `json:"commandId"`
-	Output    string `json:"output,omitempty"`
-	ExitCode  int    `json:"exitCode,omitempty"`
-	Completed bool   `json:"completed,omitempty"`
-}
-
-type CommandResponseData struct {
-	CommandID string `json:"commandId"`
-	Output    string `json:"output"`
-	ExitCode  int    `json:"exitCode"`
-}
-
 type AuditEvent struct {
 	Action    string    `json:"action"`
 	Message   string    `json:"message,omitempty"`
 	Severity  string    `json:"severity,omitempty"`
 	Command   string    `json:"command,omitempty"`
 	ExitCode  *int      `json:"exitCode,omitempty"`
+	Reason    string    `json:"reason,omitempty"`
 	Timestamp time.Time `json:"timestamp,omitempty"`
 }
 
@@ -181,13 +178,13 @@ type ScanPayload struct {
 }
 
 type Agent struct {
-	conn      *websocket.Conn
 	config    Config
-	terminals map[string]platform.Terminal
-	writeMu   sync.Mutex
+	link      link
+	outbox    outbox
+	commands  commandSet
+	terminals terminalSet
 	httpMu    sync.Mutex
 	httpClient *http.Client
-	machineId string
 	shutdownCh chan struct{} // signals graceful shutdown (e.g. update)
 
 	packageScanMu   sync.Mutex
@@ -216,21 +213,9 @@ type Agent struct {
 	pending *pendingUpdate
 }
 
-// writeJSON serializes websocket writes to avoid concurrent writer errors.
-func (a *Agent) writeJSON(v interface{}) error {
-	a.writeMu.Lock()
-	defer a.writeMu.Unlock()
-
-	if a.conn == nil {
-		return fmt.Errorf("no active websocket connection")
-	}
-
-	return a.conn.WriteJSON(v)
-}
-
 // verifyHMAC verifies the HMAC signature of a secure message
 // Returns the unwrapped payload if valid, error otherwise
-func (a *Agent) verifyHMAC(secureData SecureMessageData, messageType string) (interface{}, error) {
+func (a *Agent) verifyHMAC(secureData SecureMessageData, messageType string) (json.RawMessage, error) {
 	// Reconstruct the message exactly like Node.js JSON.stringify on the server
 	// Field order: type, sessionId, machineId, payload, nonce, timestamp
 	// CRITICAL: payload is sent as a JSON string, so we embed it directly (already serialized)
@@ -256,20 +241,20 @@ func (a *Agent) verifyHMAC(secureData SecureMessageData, messageType string) (in
 
 	// Compare HMACs (constant-time comparison to prevent timing attacks)
 	if !hmac.Equal([]byte(expectedHMAC), []byte(secureData.HMAC)) {
-		return nil, fmt.Errorf("HMAC verification failed: signature mismatch")
+		return nil, errSignature
 	}
 
 	// Verify timestamp (prevent replay attacks with old messages)
 	msgTime, err := time.Parse(time.RFC3339, secureData.Timestamp)
 	if err != nil {
-		return nil, fmt.Errorf("invalid timestamp format: %v", err)
+		return nil, fmt.Errorf("%w: invalid timestamp", errFormat)
 	}
 
 	// Allow reasonable clock skew (default +/-5 minutes); warn if beyond 60s
 	age := time.Since(msgTime)
 	const maxSkew = 5 * time.Minute
 	if age < -maxSkew || age > maxSkew {
-		return nil, fmt.Errorf("message timestamp out of acceptable range: %v", age)
+		return nil, fmt.Errorf("%w: message is %v old", errClock, age)
 	}
 	if age < -60*time.Second || age > 60*time.Second {
 		log.Printf("⚠️ clock skew detected for %s: %v (session %s)", messageType, age, short(secureData.SessionID))
@@ -277,10 +262,9 @@ func (a *Agent) verifyHMAC(secureData SecureMessageData, messageType string) (in
 
 	// Reject replays of an already accepted message within the skew window
 	if !a.rememberNonce(secureData.Nonce) {
-		return nil, fmt.Errorf("replayed nonce")
+		return nil, errReplay
 	}
 
-	log.Printf("✅ HMAC verified for %s (session: %s, nonce: %s)", messageType, short(secureData.SessionID), short(secureData.Nonce))
 	return secureData.Payload, nil
 }
 
@@ -338,7 +322,7 @@ func (a *Agent) httpBaseURL() string {
 
 // sendScanProgress posts live scan progress to the server so the UI can render ETA and phase
 func (a *Agent) sendScanProgress(phase string, percent int, etaSeconds int64) {
-	if a.machineId == "" {
+	if a.machineID() == "" {
 		return
 	}
 	base := a.httpBaseURL()
@@ -347,7 +331,7 @@ func (a *Agent) sendScanProgress(phase string, percent int, etaSeconds int64) {
 	}
 
 	payload := map[string]interface{}{
-		"machineId":  a.machineId,
+		"machineId":  a.machineID(),
 		"phase":      phase,
 		"progress":   percent,
 		"etaSeconds": etaSeconds,
@@ -386,7 +370,7 @@ func (a *Agent) sendAudit(events []AuditEvent) {
 	if len(events) == 0 {
 		return
 	}
-	if a.machineId == "" {
+	if a.machineID() == "" {
 		return
 	}
 
@@ -396,7 +380,7 @@ func (a *Agent) sendAudit(events []AuditEvent) {
 	}
 
 	payload := map[string]interface{}{
-		"machineId": a.machineId,
+		"machineId": a.machineID(),
 		"events":    events,
 	}
 
@@ -432,7 +416,7 @@ func (a *Agent) sendAudit(events []AuditEvent) {
 }
 
 func (a *Agent) sendPackageScan(packages []PackageInfo, summary ScanSummary, configFindings []SecurityFinding, integrityFindings []SecurityFinding, events []SecurityEvent) {
-	if a.machineId == "" {
+	if a.machineID() == "" {
 		return
 	}
 
@@ -444,7 +428,7 @@ func (a *Agent) sendPackageScan(packages []PackageInfo, summary ScanSummary, con
 	}
 
 	payload := ScanPayload{
-		MachineID:         a.machineId,
+		MachineID:         a.machineID(),
 		Packages:          packages,
 		Summary:           summary,
 		ConfigFindings:    configFindings,
@@ -500,7 +484,7 @@ type SecurityEventPayload struct {
 
 // checkAndReportSecurityEvents checks for new security events and reports them immediately
 func (a *Agent) checkAndReportSecurityEvents() {
-	if a.machineId == "" {
+	if a.machineID() == "" {
 		return
 	}
 
@@ -555,7 +539,7 @@ func (a *Agent) sendSecurityEvents(events []SecurityEvent) {
 	}
 
 	payload := SecurityEventPayload{
-		MachineID: a.machineId,
+		MachineID: a.machineID(),
 		Events:    events,
 	}
 
@@ -660,7 +644,6 @@ func runAgent() {
 
 	agent := &Agent{
 		config:            config,
-		terminals:         make(map[string]platform.Terminal),
 		httpClient:        &http.Client{Timeout: 30 * time.Second},
 		fileHashes:        make(map[string]fileHashEntry),
 		reportedEvents:    make(map[string]time.Time),
@@ -678,10 +661,9 @@ func runAgent() {
 	go func() {
 		<-sigChan
 		log.Println("Shutting down gracefully...")
+		agent.stopWork()
 		close(shutdownCh)
-		if agent.conn != nil {
-			agent.conn.Close()
-		}
+		agent.closeConn()
 		// Do NOT call os.Exit here — it bypasses the Windows Service
 		// handler's proper shutdown sequence. runAgent() returns
 		// once shutdownCh is closed, letting the SCM handler clean up.
@@ -828,7 +810,8 @@ func (a *Agent) connect() error {
 		return fmt.Errorf("dial error: %w", err)
 	}
 
-	a.conn = conn
+	a.setOnline(false)
+	a.setConn(conn)
 	log.Println("Connected successfully")
 
 	// Send registration
@@ -854,46 +837,55 @@ func (a *Agent) register() error {
 		Platform:     runtime.GOOS,
 		AgentVersion: Version,
 		Arch:         runtime.GOARCH,
+
+		Features:        agentFeatures,
+		Terminals:       a.terminals.ids(),
+		RunningCommands: append(a.commands.ids(), a.outbox.pendingIDs()...),
 	}
 
 	return a.writeJSON(msg)
 }
 
 func (a *Agent) run() error {
-	// Start heartbeat
-	heartbeatTicker := time.NewTicker(5 * time.Second)
-	defer heartbeatTicker.Stop()
-
-	// Start security monitoring (every 10 seconds)
-	securityTicker := time.NewTicker(10 * time.Second)
-	defer securityTicker.Stop()
-
-	go func() {
-		for range heartbeatTicker.C {
-			a.sendHeartbeat()
-		}
+	conn := a.currentConn()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		conn.Close()
+		a.setOnline(false)
+		a.terminals.serverLost(orphanedShellLimit)
 	}()
 
-	go func() {
-		for range securityTicker.C {
-			a.checkAndReportSecurityEvents()
-		}
-	}()
+	watchConnection(ctx, conn)
+	every(ctx, 5*time.Second, a.sendHeartbeat)
+	every(ctx, 10*time.Second, a.checkAndReportSecurityEvents)
 
-	// Listen for messages
+	// Messages are handled strictly one after the other, otherwise keystrokes
+	// overtake each other. Handlers must not block.
 	for {
-		var msg Message
-		err := a.conn.ReadJSON(&msg)
+		_, raw, err := conn.ReadMessage()
 		if err != nil {
 			return fmt.Errorf("read error: %w", err)
 		}
+		conn.SetReadDeadline(time.Now().Add(readTimeout))
 
-		go a.handleMessage(msg)
+		var msg Message
+		if err := json.Unmarshal(raw, &msg); err != nil {
+			log.Printf("Ignoring malformed message (%d bytes)", len(raw))
+			continue
+		}
+		a.handleMessage(msg)
 	}
 }
 
+// stopWork ends commands and shells before the process exits.
+func (a *Agent) stopWork() {
+	a.terminals.closeAll()
+	a.commands.stopAll(reasonShutdown, 6*time.Second)
+}
+
 func (a *Agent) sendHeartbeat() {
-	if a.machineId == "" {
+	if a.machineID() == "" {
 		// Cannot send heartbeat without machine ID
 		return
 	}
@@ -903,7 +895,7 @@ func (a *Agent) sendHeartbeat() {
 
 	msg := HeartbeatMessage{
 		Type:      "heartbeat",
-		MachineID: a.machineId,
+		MachineID: a.machineID(),
 		Metrics:   metrics,
 		Ports:     ports,
 	}
@@ -919,89 +911,48 @@ func (a *Agent) sendHeartbeat() {
 func (a *Agent) handleMessage(msg Message) {
 	switch msg.Type {
 	case "registered":
-		if msg.MachineID != "" {
-			a.machineId = msg.MachineID
-		} else if len(msg.Data) > 0 {
+		id := msg.MachineID
+		if id == "" && len(msg.Data) > 0 {
 			var payload struct {
 				MachineID string `json:"machineId"`
 			}
-			if err := json.Unmarshal(msg.Data, &payload); err == nil && payload.MachineID != "" {
-				a.machineId = payload.MachineID
+			if err := json.Unmarshal(msg.Data, &payload); err == nil {
+				id = payload.MachineID
 			}
 		}
-		if a.machineId != "" {
-			log.Printf("Registered with machine ID: %s", a.machineId)
-			a.onRegistered()
+		if id == "" {
+			return
 		}
+		a.setMachineID(id)
+		log.Printf("Registered with machine ID: %s", id)
+		a.onRegistered()
+		a.terminals.serverBack()
+		a.setOnline(true)
+		a.flushOutbox()
 
 	case "execute_command":
-		// NEW: Secure execute_command with HMAC verification
-		var secureData SecureMessageData
-		if err := json.Unmarshal(msg.Data, &secureData); err != nil {
-			log.Printf("Failed to unmarshal execute_command secure envelope: %v", err)
+		var data ExecuteCommandData
+		if _, err := a.openSecure(msg, "execute_command", &data); err != nil {
+			a.rejectCommand(msg, err)
 			return
 		}
+		a.executeCommand(data)
 
-
-		// Verify HMAC signature
-		payload, err := a.verifyHMAC(secureData, "execute_command")
-		if err != nil {
-			log.Printf("⚠️ HMAC verification failed for execute_command: %v", err)
+	case "cancel_command":
+		var data ExecuteCommandData
+		if _, err := a.openSecure(msg, "cancel_command", &data); err != nil {
+			log.Printf("⚠️ Rejected cancel_command: %v", err)
 			return
 		}
-
-		// Extract the actual command data from payload
-		payloadBytes, ok := payload.(json.RawMessage)
-		if !ok {
-			log.Printf("Failed to parse execute_command payload: unexpected type %T", payload)
-			return
-		}
-
-		// The payload is a JSON string, so we need to unmarshal it twice:
-		// First to get the string value, then to parse that string as JSON
-		var payloadStr string
-		if err := json.Unmarshal(payloadBytes, &payloadStr); err != nil {
-			log.Printf("Failed to unmarshal execute_command payload string: %v", err)
-			return
-		}
-
-		var cmdData ExecuteCommandData
-		if err := json.Unmarshal([]byte(payloadStr), &cmdData); err != nil {
-			log.Printf("Failed to unmarshal execute_command payload: %v", err)
-			return
-		}
-
-		log.Printf("✅ HMAC verified for execute_command (commandId: %s, nonce: %s)", short(cmdData.CommandID), short(secureData.Nonce))
-		a.executeCommand(cmdData)
+		a.cancelCommand(data.CommandID)
 
 	case "update_agent":
-		// HMAC-protected like execute_command; unsigned requests are ignored
-		var secureData SecureMessageData
-		if err := json.Unmarshal(msg.Data, &secureData); err != nil {
-			log.Printf("Failed to unmarshal update_agent secure envelope: %v", err)
-			return
-		}
-		payload, err := a.verifyHMAC(secureData, "update_agent")
-		if err != nil {
-			log.Printf("⚠️ Rejected update_agent: %v", err)
-			return
-		}
-		payloadBytes, ok := payload.(json.RawMessage)
-		if !ok {
-			log.Printf("Failed to parse update_agent payload: unexpected type %T", payload)
-			return
-		}
-		var payloadStr string
-		if err := json.Unmarshal(payloadBytes, &payloadStr); err != nil {
-			log.Printf("Failed to unmarshal update_agent payload string: %v", err)
-			return
-		}
 		var upd UpdateAgentPayload
-		if err := json.Unmarshal([]byte(payloadStr), &upd); err != nil {
-			log.Printf("Failed to unmarshal update_agent payload: %v", err)
+		if _, err := a.openSecure(msg, "update_agent", &upd); err != nil {
+			a.rejectCommand(msg, err)
 			return
 		}
-		a.handleUpdateAgent(upd)
+		go a.handleUpdateAgent(upd) // downloads for up to minutes
 
 	case "spawn_shell":
 		var data SpawnShellData
@@ -1012,86 +963,33 @@ func (a *Agent) handleMessage(msg Message) {
 		a.spawnShell(data)
 
 	case "terminal_stdin":
-		// First, try to unmarshal as secure message with HMAC
-		var secureData SecureMessageData
-		if err := json.Unmarshal(msg.Data, &secureData); err != nil {
-			log.Printf("Failed to unmarshal terminal_stdin secure envelope: %v", err)
-			return
-		}
-
-
+		var data TerminalStdinData
 		// Server signs stdin envelopes with the logical type "terminal_input"
-		payload, err := a.verifyHMAC(secureData, "terminal_input")
+		envelope, err := a.openSecure(msg, "terminal_input", &data)
 		if err != nil {
-			log.Printf("⚠️ HMAC verification failed for terminal_input: %v", err)
+			log.Printf("⚠️ Rejected terminal_input: %v", err)
 			return
 		}
-
-		// Extract the actual terminal data from payload
-		payloadBytes, ok := payload.(json.RawMessage)
-		if !ok {
-			log.Printf("Failed to parse terminal_stdin payload: unexpected type %T", payload)
-			return
-		}
-
-		// The payload is a JSON string, so we need to unmarshal it twice:
-		// First to get the string value, then to parse that string as JSON
-		var payloadStr string
-		if err := json.Unmarshal(payloadBytes, &payloadStr); err != nil {
-			log.Printf("Failed to unmarshal terminal_stdin payload string: %v", err)
-			return
-		}
-
-		var termData TerminalStdinData
-		if err := json.Unmarshal([]byte(payloadStr), &termData); err != nil {
-			log.Printf("Failed to unmarshal terminal_stdin payload: %v", err)
-			return
-		}
-
-		// Use the sessionId from the secure envelope (not the payload)
-		termData.SessionID = secureData.SessionID
-		a.terminalStdin(termData)
+		data.SessionID = envelope.SessionID
+		a.terminalStdin(data)
 
 	case "terminal_resize":
-		// First, try to unmarshal as secure message with HMAC
-		var secureData SecureMessageData
-		if err := json.Unmarshal(msg.Data, &secureData); err != nil {
-			log.Printf("Failed to unmarshal terminal_resize secure envelope: %v", err)
-			return
-		}
-
-
-		// Verify HMAC signature
-		payload, err := a.verifyHMAC(secureData, "terminal_resize")
+		var data TerminalResizeData
+		envelope, err := a.openSecure(msg, "terminal_resize", &data)
 		if err != nil {
-			log.Printf("⚠️ HMAC verification failed for terminal_resize: %v", err)
+			log.Printf("⚠️ Rejected terminal_resize: %v", err)
 			return
 		}
+		data.SessionID = envelope.SessionID
+		a.terminalResize(data)
 
-		// Extract the actual resize data from payload
-		payloadBytes, ok := payload.(json.RawMessage)
-		if !ok {
-			log.Printf("Failed to parse terminal_resize payload: unexpected type %T", payload)
+	case "terminal_close":
+		envelope, err := a.openSecure(msg, "terminal_close", &struct{}{})
+		if err != nil {
+			log.Printf("⚠️ Rejected terminal_close: %v", err)
 			return
 		}
-
-		// The payload is a JSON string, so we need to unmarshal it twice:
-		// First to get the string value, then to parse that string as JSON
-		var payloadStr string
-		if err := json.Unmarshal(payloadBytes, &payloadStr); err != nil {
-			log.Printf("Failed to unmarshal terminal_resize payload string: %v", err)
-			return
-		}
-
-		var resizeData TerminalResizeData
-		if err := json.Unmarshal([]byte(payloadStr), &resizeData); err != nil {
-			log.Printf("Failed to unmarshal terminal_resize payload: %v", err)
-			return
-		}
-
-		// Use the sessionId from the secure envelope
-		resizeData.SessionID = secureData.SessionID
-		a.terminalResize(resizeData)
+		a.terminalClose(envelope.SessionID)
 
 	case "trigger_scan":
 		// Immediate security scan triggered by server
@@ -1101,8 +999,63 @@ func (a *Agent) handleMessage(msg Message) {
 		go a.runPackageScan()
 
 	default:
-		log.Printf("Unknown message type: %s", msg.Type)
+		if msg.Error != "" {
+			log.Printf("⚠️ Server reported an error: %.300q", msg.Error)
+			return
+		}
+		log.Printf("Unknown message type: %.64q", msg.Type)
 	}
+}
+
+var (
+	errSignature = errors.New("signature mismatch")
+	errClock     = errors.New("clock differs too much from the server")
+	errReplay    = errors.New("message was already used")
+	errFormat    = errors.New("malformed message")
+)
+
+// openSecure verifies a signed message and decodes its payload, which travels
+// as a JSON string.
+func (a *Agent) openSecure(msg Message, signedType string, out interface{}) (SecureMessageData, error) {
+	var envelope SecureMessageData
+	if err := json.Unmarshal(msg.Data, &envelope); err != nil {
+		return envelope, fmt.Errorf("%w: envelope", errFormat)
+	}
+	payload, err := a.verifyHMAC(envelope, signedType)
+	if err != nil {
+		return envelope, err
+	}
+	var inner string
+	if err := json.Unmarshal(payload, &inner); err != nil {
+		return envelope, fmt.Errorf("%w: payload", errFormat)
+	}
+	if err := json.Unmarshal([]byte(inner), out); err != nil {
+		return envelope, fmt.Errorf("%w: payload", errFormat)
+	}
+	return envelope, nil
+}
+
+// rejectCommand tells the server why a command does not run. The command id
+// comes from an unverified message, so it is only echoed, never acted on.
+func (a *Agent) rejectCommand(msg Message, cause error) {
+	log.Printf("⚠️ Rejected %s: %v", msg.Type, cause)
+	reason := reasonFormat
+	switch {
+	case errors.Is(cause, errSignature):
+		reason = reasonSignature
+	case errors.Is(cause, errClock):
+		reason = reasonClock
+	case errors.Is(cause, errReplay):
+		return // the original message is being answered
+	}
+	var envelope SecureMessageData
+	var inner string
+	var data ExecuteCommandData
+	if json.Unmarshal(msg.Data, &envelope) != nil || json.Unmarshal(envelope.Payload, &inner) != nil ||
+		json.Unmarshal([]byte(inner), &data) != nil || !commandIDPattern.MatchString(data.CommandID) {
+		return
+	}
+	a.respond(data.CommandID, "", true, 1, reason)
 }
 
 func (a *Agent) maybeRunPackageScan() {
@@ -1161,236 +1114,6 @@ func (a *Agent) runPackageScan() {
 		len(pkgs), len(integrityFindings), len(configFindings), len(authEvents))
 
 	a.sendPackageScan(pkgs, summary, configFindings, integrityFindings, authEvents)
-}
-
-func (a *Agent) executeCommand(data ExecuteCommandData) {
-	log.Printf("Executing command (id: %s, %d bytes)", data.CommandID, len(data.Command))
-
-	a.emitAudit(AuditEvent{
-		Action:    "COMMAND_START",
-		Message:   fmt.Sprintf("Command requested: %s", data.Command),
-		Severity:  "info",
-		Command:   data.Command,
-		Timestamp: time.Now(),
-	})
-
-	// Cross-platform command translation
-	// Translate common Linux commands to Windows equivalents and vice versa
-	actualCommand := data.Command
-	if runtime.GOOS == "windows" {
-		cmdMapping := map[string]string{
-			"reboot":            "shutdown /r /t 0",
-			"shutdown -r now":   "shutdown /r /t 0",
-			"shutdown -h now":   "shutdown /s /t 0",
-			"shutdown now":      "shutdown /s /t 0",
-			"poweroff":          "shutdown /s /t 0",
-			"systemctl reboot":  "shutdown /r /t 0",
-			"systemctl poweroff": "shutdown /s /t 0",
-			"init 6":            "shutdown /r /t 0",
-			"init 0":            "shutdown /s /t 0",
-		}
-		if mapped, ok := cmdMapping[strings.TrimSpace(actualCommand)]; ok {
-			log.Printf("Translated Linux command to its Windows equivalent (id: %s)", data.CommandID)
-			actualCommand = mapped
-		}
-	}
-
-	// Check if this is a system command (reboot, shutdown, etc.)
-	isSystemCommand := false
-	lowerCmd := strings.ToLower(strings.TrimSpace(actualCommand))
-
-	for _, dangerous := range platform.Current.DangerousCommands() {
-		if lowerCmd == strings.ToLower(dangerous) || strings.Contains(lowerCmd, strings.ToLower(dangerous)) {
-			isSystemCommand = true
-			log.Printf("Detected system command, will execute in background")
-			break
-		}
-	}
-
-	sendOutput := func(output string, completed bool, exitCode int) {
-		payload := CommandResponseMessage{
-			Type:      "command_response",
-			MachineID: a.machineId,
-			CommandID: data.CommandID,
-			Output:    output,
-			ExitCode:  exitCode,
-			Completed: completed,
-		}
-		if err := a.writeJSON(payload); err != nil {
-			log.Printf("Failed to send command output: %v", err)
-		}
-	}
-
-	// For system commands, send immediate response and kick off in background
-	if isSystemCommand {
-		outputMsg := fmt.Sprintf("System command initiated: %s\nThe system will reboot shortly.\n", actualCommand)
-
-		sendOutput(outputMsg, false, 0)
-		sendOutput("", true, -1)
-
-		go func() {
-			time.Sleep(1 * time.Second)
-			shellArgs := platform.Current.ShellCommand()
-			cmd := exec.Command(shellArgs[0], append(shellArgs[1:], actualCommand)...)
-			cmd.Run()
-		}()
-		return
-	}
-
-	// Execute command via platform shell and capture output via pipes
-	shellArgs := platform.Current.ShellCommand()
-	cmd := exec.Command(shellArgs[0], append(shellArgs[1:], actualCommand)...)
-
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		log.Printf("Failed to create stdout pipe: %v", err)
-		sendOutput(fmt.Sprintf("Failed to start command: %v\n", err), true, 1)
-		return
-	}
-	cmd.Stderr = cmd.Stdout // merge stderr into stdout
-
-	if err := cmd.Start(); err != nil {
-		log.Printf("Failed to start command: %v", err)
-		sendOutput(fmt.Sprintf("Failed to start command: %v\n", err), true, 1)
-		return
-	}
-
-	// Use a channel to signal when reading is done
-	readerDone := make(chan struct{})
-
-	// Stream output
-	go func() {
-		defer close(readerDone)
-		buf := make([]byte, 8192)
-		for {
-			n, err := stdout.Read(buf)
-			if n > 0 {
-				sendOutput(string(buf[:n]), false, 0)
-			}
-			if err != nil {
-				if err != io.EOF {
-					if !strings.Contains(err.Error(), "input/output error") {
-						log.Printf("Command read error: %v", err)
-					}
-				}
-				return
-			}
-		}
-	}()
-
-	go func() {
-		err := cmd.Wait()
-
-		// Wait for the reader to finish sending all output
-		<-readerDone
-
-		// Small delay to ensure all output messages are processed before completion signal
-		time.Sleep(100 * time.Millisecond)
-
-		exitCode := 0
-		if err != nil {
-			if exitErr, ok := err.(*exec.ExitError); ok {
-				exitCode = exitErr.ExitCode()
-			} else {
-				exitCode = 1
-			}
-		}
-
-		exit := exitCode
-		severity := "warn"
-		if exitCode == 0 {
-			severity = "info"
-		}
-		a.emitAudit(AuditEvent{
-			Action:    "COMMAND_END",
-			Message:   fmt.Sprintf("Command finished: %s", data.Command),
-			Severity:  severity,
-			Command:   data.Command,
-			ExitCode:  &exit,
-			Timestamp: time.Now(),
-		})
-
-		sendOutput("", true, exitCode)
-	}()
-}
-
-// updateAgent handles agent self-update in a robust way
-// It creates an external update script that runs independently of the agent process
-// Security: Uses RSA-SHA256 signature verification and SHA-256 hash validation
-func (a *Agent) spawnShell(data SpawnShellData) {
-	log.Printf("Spawning shell for session: %s", data.SessionID)
-
-	// Use platform-specific terminal spawning (PTY on Linux, ConPTY/pipes on Windows)
-	term, err := platform.Current.SpawnTerminal()
-	if err != nil {
-		log.Printf("Failed to spawn terminal: %v", err)
-		return
-	}
-
-	a.terminals[data.SessionID] = term
-
-	// Read output and send to server
-	go func() {
-		defer func() {
-			delete(a.terminals, data.SessionID)
-			term.Close()
-		}()
-
-		buf := make([]byte, 8192)
-		for {
-			n, err := term.Read(buf)
-			if err != nil {
-				if err != io.EOF {
-					log.Printf("Terminal read error for session %s: %v", data.SessionID, err)
-				}
-				return
-			}
-
-			if n > 0 {
-				msg := TerminalOutputMessage{
-					Type:      "terminal_output",
-					SessionID: data.SessionID,
-					Output:    string(buf[:n]),
-				}
-
-				if err = a.writeJSON(msg); err != nil {
-					log.Printf("Failed to send terminal output for session %s: %v", data.SessionID, err)
-					return
-				}
-			}
-		}
-	}()
-}
-
-func (a *Agent) terminalStdin(data TerminalStdinData) {
-	term, ok := a.terminals[data.SessionID]
-	if !ok {
-		log.Printf("Terminal session not found: %s (available: %v)", data.SessionID, a.getTerminalSessions())
-		return
-	}
-
-	n, err := term.Write([]byte(data.Data))
-	if err != nil {
-		log.Printf("Failed to write to terminal: %v", err)
-	} else {
-		log.Printf("Wrote %d bytes to terminal", n)
-	}
-}
-
-func (a *Agent) getTerminalSessions() []string {
-	sessions := make([]string, 0, len(a.terminals))
-	for sid := range a.terminals {
-		sessions = append(sessions, sid)
-	}
-	return sessions
-}
-
-func (a *Agent) terminalResize(data TerminalResizeData) {
-	term, ok := a.terminals[data.SessionID]
-	if !ok {
-		return
-	}
-	term.Resize(data.Cols, data.Rows)
 }
 
 func collectMetrics() Metrics {

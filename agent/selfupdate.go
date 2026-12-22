@@ -177,7 +177,7 @@ func (a *Agent) handleUpdateAgent(payload UpdateAgentPayload) {
 	sendOutput := func(output string, completed bool, exitCode int) {
 		msg := CommandResponseMessage{
 			Type:      "command_response",
-			MachineID: a.machineId,
+			MachineID: a.machineID(),
 			CommandID: payload.CommandID,
 			Output:    output,
 			ExitCode:  exitCode,
@@ -269,9 +269,8 @@ func (a *Agent) handleUpdateAgent(payload UpdateAgentPayload) {
 	// both systemd (Restart=always/on-failure) and the Windows SCM recovery
 	// actions restart the service with the new binary.
 	time.Sleep(500 * time.Millisecond)
-	if a.conn != nil {
-		a.conn.Close()
-	}
+	a.stopWork()
+	a.closeConn()
 	os.Exit(restartExitCode)
 }
 
@@ -502,13 +501,11 @@ func (a *Agent) onRegistered() {
 	}
 	msg := CommandResponseMessage{
 		Type:      "command_response",
-		MachineID: a.machineId,
+		MachineID: a.machineID(),
 		CommandID: p.marker.CommandID,
 		Output:    output,
 		ExitCode:  exitCode,
 		Completed: true,
 	}
-	if err := a.writeJSON(msg); err != nil {
-		log.Printf("Failed to report update result: %v", err)
-	}
+	a.sendCommandResponse(msg)
 }

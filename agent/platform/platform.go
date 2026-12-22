@@ -6,6 +6,8 @@ package platform
 
 import (
 	"os"
+	"os/exec"
+	"time"
 )
 
 // Terminal represents an interactive pseudo-terminal session.
@@ -17,8 +19,10 @@ type Terminal interface {
 	Write(p []byte) (n int, err error)
 	// Resize changes the terminal dimensions.
 	Resize(cols, rows int) error
-	// Close terminates the terminal session.
+	// Close terminates the terminal session and everything started in it.
 	Close() error
+	// Wait blocks until the shell has ended and returns its exit code.
+	Wait() int
 }
 
 // Port describes a listening network port.
@@ -93,9 +97,16 @@ type Platform interface {
 	// []string{"powershell.exe", "-Command"} for Windows.
 	ShellCommand() []string
 
-	// DangerousCommands returns glob-like patterns for commands that should be
-	// flagged as dangerous (reboot, shutdown, etc.).
-	DangerousCommands() []string
+	// PrepareCommand sets a command up, before it starts, so that it can be
+	// ended together with its child processes.
+	PrepareCommand(cmd *exec.Cmd)
+
+	// TerminateCommand ends a started command and its children: politely
+	// first, by force after grace.
+	TerminateCommand(cmd *exec.Cmd, grace time.Duration)
+
+	// ExitCode maps the state of an ended process to a shell-like exit code.
+	ExitCode(state *os.ProcessState) int
 
 	// ---------- OS info ----------
 

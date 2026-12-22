@@ -15,7 +15,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -31,27 +33,43 @@ type WindowsPlatform struct {
 	lastEventTime string // tracks the last read Windows Event Log timestamp
 }
 
-// ---------- windowsTerminal wraps a ConPTY / piped process ----------
+// ---------- windowsTerminal: fallback without ConPTY ----------
 
-// windowsTerminal is a simple pipe-based terminal for Windows.
-// For production use a ConPTY wrapper (github.com/UserExistsError/conpty)
-// could be linked in; here we provide a baseline with stdin/stdout pipes.
+// windowsTerminal is a simple pipe-based terminal for Windows versions before
+// 10 1809, which have no ConPTY (see conpty_windows.go): no echo, no resize.
 type windowsTerminal struct {
-	cmd    *exec.Cmd
-	stdin  *os.File // write end of stdin pipe
-	stdout *os.File // read end of stdout pipe
+	cmd       *exec.Cmd
+	stdin     *os.File // write end of stdin pipe
+	stdout    *os.File // read end of stdout pipe
+	exited    chan struct{}
+	closeOnce sync.Once
 }
 
 func (t *windowsTerminal) Read(p []byte) (int, error)  { return t.stdout.Read(p) }
 func (t *windowsTerminal) Write(p []byte) (int, error)  { return t.stdin.Write(p) }
-func (t *windowsTerminal) Resize(cols, rows int) error   { return nil /* ConPTY resize here */ }
+func (t *windowsTerminal) Resize(cols, rows int) error   { return nil }
+func (t *windowsTerminal) Wait() int {
+	<-t.exited
+	return t.cmd.ProcessState.ExitCode()
+}
 func (t *windowsTerminal) Close() error {
-	t.stdin.Close()
-	t.stdout.Close()
-	if t.cmd.Process != nil {
-		t.cmd.Process.Kill()
-	}
+	t.closeOnce.Do(func() {
+		killTree(t.cmd.Process.Pid)
+		t.stdin.Close()
+		t.stdout.Close()
+	})
 	return nil
+}
+
+// killTree ends a process and its children.
+func killTree(pid int) {
+	cmd := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid))
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+	if err := cmd.Run(); err != nil {
+		if p, err := os.FindProcess(pid); err == nil {
+			p.Kill()
+		}
+	}
 }
 
 // ---------- Platform interface ----------
@@ -70,6 +88,19 @@ func (p *WindowsPlatform) RootDiskPath() string    { return `C:\` }
 func (p *WindowsPlatform) SpawnTerminal() (Terminal, error) {
 	// Determine the best available shell
 	shell := pickWindowsShell()
+
+	if conptyAvailable() {
+		args := []string{shell}
+		if strings.Contains(shell, "pwsh") || strings.Contains(shell, "powershell") {
+			args = append(args, "-NoLogo")
+		}
+		term, err := startConpty(args, 80, 24)
+		if err == nil {
+			return term, nil
+		}
+		log.Printf("ConPTY failed, falling back to pipes: %v", err)
+	}
+
 	var cmd *exec.Cmd
 	if strings.Contains(shell, "pwsh") || strings.Contains(shell, "powershell") {
 		// -NoExit keeps PowerShell alive reading stdin interactively via pipes
@@ -116,11 +147,17 @@ func (p *WindowsPlatform) SpawnTerminal() (Terminal, error) {
 
 	log.Printf("Spawned Windows terminal: %s (PID %d)", shell, cmd.Process.Pid)
 
-	return &windowsTerminal{
+	t := &windowsTerminal{
 		cmd:    cmd,
 		stdin:  stdinW,
 		stdout: stdoutR,
-	}, nil
+		exited: make(chan struct{}),
+	}
+	go func() {
+		cmd.Wait()
+		close(t.exited)
+	}()
+	return t, nil
 }
 
 func (p *WindowsPlatform) ShellCommand() []string {
@@ -131,16 +168,21 @@ func (p *WindowsPlatform) ShellCommand() []string {
 	return []string{shell, "/C"}
 }
 
-func (p *WindowsPlatform) DangerousCommands() []string {
-	return []string{
-		"shutdown /r",
-		"shutdown /s",
-		"Restart-Computer",
-		"Stop-Computer",
-		"Format-Volume",
-		"Clear-Disk",
-		"Remove-Partition",
+func (p *WindowsPlatform) PrepareCommand(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000} // CREATE_NO_WINDOW
+}
+
+// TerminateCommand has no polite way: processes without a console window
+// cannot be asked to end.
+func (p *WindowsPlatform) TerminateCommand(cmd *exec.Cmd, _ time.Duration) {
+	killTree(cmd.Process.Pid)
+}
+
+func (p *WindowsPlatform) ExitCode(state *os.ProcessState) int {
+	if state == nil {
+		return 1
 	}
+	return state.ExitCode()
 }
 
 func (p *WindowsPlatform) GetOSInfo() OSInfo {

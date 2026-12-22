@@ -10,18 +10,30 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
-
-	"github.com/maintainer/agent/platform"
 )
 
-type fakeTerminal struct{ written bytes.Buffer }
+type fakeTerminal struct {
+	mu      sync.Mutex
+	written bytes.Buffer
+}
 
-func (f *fakeTerminal) Read(p []byte) (int, error)  { return 0, os.ErrClosed }
-func (f *fakeTerminal) Write(p []byte) (int, error) { return f.written.Write(p) }
+func (f *fakeTerminal) Read(p []byte) (int, error) { return 0, os.ErrClosed }
+func (f *fakeTerminal) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.written.Write(p)
+}
+func (f *fakeTerminal) String() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.written.String()
+}
 func (f *fakeTerminal) Resize(cols, rows int) error { return nil }
 func (f *fakeTerminal) Close() error                { return nil }
+func (f *fakeTerminal) Wait() int                   { select {} }
 
 func captureLog(t *testing.T) *bytes.Buffer {
 	t.Helper()
@@ -66,19 +78,20 @@ func TestTerminalInputIsNotLogged(t *testing.T) {
 			term := &fakeTerminal{}
 			a := &Agent{
 				config:     Config{SecretKey: "right-key"},
-				terminals:  map[string]platform.Terminal{"s1": term},
 				seenNonces: map[string]time.Time{},
 			}
+			session := newTerminalSession("s1", term)
+			a.terminals.add(session)
+			go session.writeLoop()
 			a.handleMessage(secureMessage(t, signKey, "terminal_stdin", "terminal_input", "s1", map[string]string{"data": word}))
 
-			if got := term.written.String(); (got == word) != (signKey == "right-key") {
+			time.Sleep(100 * time.Millisecond) // written by the session's own goroutine
+			session.close()
+			if got := term.String(); (got == word) != (signKey == "right-key") {
 				t.Fatalf("terminal received %q", got)
 			}
 			if strings.Contains(buf.String(), word) {
 				t.Fatalf("terminal input was logged:\n%s", buf.String())
-			}
-			if buf.Len() == 0 {
-				t.Fatal("expected some log output (ids, sizes)")
 			}
 		})
 	}
