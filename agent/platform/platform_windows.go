@@ -552,7 +552,7 @@ func (p *WindowsPlatform) LoginCheck() CheckStatus {
 	p.loginMu.Lock()
 	defer p.loginMu.Unlock()
 	if p.loginCheck.Status == "" {
-		return CheckStatus{Status: CheckError, Detail: "starting", At: time.Now()}
+		return CheckStatus{Status: CheckError, Detail: CheckStarting, At: time.Now()}
 	}
 	return p.loginCheck
 }

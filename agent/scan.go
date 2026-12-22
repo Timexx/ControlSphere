@@ -18,6 +18,8 @@ const (
 	scanInterval    = 30 * time.Minute
 	scanRetry       = 5 * time.Minute // after a scan that did not reach the server
 	scanSendTimeout = 3 * time.Minute
+	// The monitoring of Windows starts with its first poll after 10 s
+	loginStartTimeout = 20 * time.Second
 )
 
 type PackageInfo = platform.PackageInfo
@@ -116,7 +118,7 @@ func (a *Agent) runScan() error {
 
 	progress("config", 70)
 	payload.ConfigFindings, payload.Checks["config"] = platform.Current.CheckConfig()
-	payload.Checks["logins"] = platform.Current.LoginCheck()
+	payload.Checks["logins"] = settledLoginCheck()
 
 	log.Printf("Security scan: %d packages, %d integrity findings, %d config findings",
 		len(payload.Packages), len(payload.IntegrityFindings), len(payload.ConfigFindings))
@@ -128,6 +130,19 @@ func (a *Agent) runScan() error {
 	// Only now: findings that did not arrive are found again next time
 	commit()
 	return nil
+}
+
+// settledLoginCheck waits for the login monitoring to get going. The status of
+// a scan right after the start would otherwise stand until the next one.
+func settledLoginCheck() CheckStatus {
+	deadline := time.Now().Add(loginStartTimeout)
+	for {
+		check := platform.Current.LoginCheck()
+		if check.Detail != platform.CheckStarting || time.Now().After(deadline) {
+			return check
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // sendScanProgress is best effort.

@@ -77,6 +77,9 @@ const (
 	CheckError       = "error"       // should work, but failed
 )
 
+// CheckStarting is the detail of a check that is about to work.
+const CheckStarting = "starting"
+
 // CheckStatus tells whether a security check really looked at anything, so
 // that "no findings" is never mistaken for "not checked".
 type CheckStatus struct {

@@ -47,15 +47,20 @@ type authLog struct {
 	saved  authPosition
 }
 
-func (l *authLog) poll(send func([]SecurityEvent) error) {
+// begin starts watching with the first call.
+func (l *authLog) begin() {
 	l.start.Do(func() {
 		if data, err := os.ReadFile(authStatePath); err == nil {
 			json.Unmarshal(data, &l.pos)
 			l.saved = l.pos
 		}
-		l.setStatus(CheckError, "starting")
+		l.setStatus(CheckError, CheckStarting)
 		go l.watch()
 	})
+}
+
+func (l *authLog) poll(send func([]SecurityEvent) error) {
+	l.begin()
 	pos := l.position()
 	if err := l.tracker.report(time.Now(), send); err != nil {
 		log.Printf("Login events could not be sent: %v", err)
@@ -102,6 +107,7 @@ func (l *authLog) setStatus(status, detail string) {
 
 // check returns the current state; a running watcher was active just now.
 func (l *authLog) check() CheckStatus {
+	l.begin()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	status := l.status

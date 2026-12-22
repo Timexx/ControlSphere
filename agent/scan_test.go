@@ -29,6 +29,28 @@ func (brokenPlatform) LoginCheck() platform.CheckStatus {
 	return platform.CheckStatus{Status: platform.CheckUnavailable, Detail: "no SSH server installed"}
 }
 
+// slowLogins needs a moment to start watching.
+type slowLogins struct {
+	platform.Platform
+	calls *int
+}
+
+func (p slowLogins) LoginCheck() platform.CheckStatus {
+	if *p.calls++; *p.calls < 3 {
+		return platform.CheckStatus{Status: platform.CheckError, Detail: platform.CheckStarting}
+	}
+	return platform.CheckStatus{Status: platform.CheckOK}
+}
+
+func TestScanWaitsForTheLoginMonitoring(t *testing.T) {
+	previous := platform.Current
+	platform.Current = slowLogins{previous, new(int)}
+	t.Cleanup(func() { platform.Current = previous })
+	if check := settledLoginCheck(); check.Status != platform.CheckOK {
+		t.Fatalf("got %+v", check)
+	}
+}
+
 // A failed package query must not look like a machine without packages.
 func TestScanReportsFailedChecks(t *testing.T) {
 	previous := platform.Current
