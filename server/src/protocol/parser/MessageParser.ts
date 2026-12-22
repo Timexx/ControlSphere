@@ -111,8 +111,8 @@ export class MessageParser implements IMessageParser {
         }
       } catch (parseError) {
         this.logger.warn('JsonParseError', {
-          jsonStr: jsonStr.substring(0, 100),
-          error: (parseError as Error).message
+          length: jsonStr.length,
+          error: (parseError as Error).name
         })
         
         // Skip malformed JSON and try again

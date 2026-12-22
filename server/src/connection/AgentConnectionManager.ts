@@ -302,7 +302,7 @@ export class AgentConnectionManager {
           // STRICT PROTOCOL ENFORCEMENT: Reject messages without type field
           // Agents must be updated to use modern protocol
           this.logger.error('MessageMissingTypeRejected', { 
-            sample: JSON.stringify(message.data).slice(0, 200),
+            fields: Object.keys(message.data ?? {}).slice(0, 20),
             reason: 'Modern protocol requires explicit type field. Please update agent.'
           })
           if (ws && ws.readyState === WebSocket.OPEN) {
@@ -400,17 +400,6 @@ export class AgentConnectionManager {
    * ISO 27001 A.14.2.1: Validates secretKey format and sanitizes before storage
    */
   private async handleAgentRegistration(data: any, ws?: WebSocket): Promise<string> {
-    // Debug logging for secretKey validation
-    this.logger.debug('SecretKeyValidation', {
-      hasSecretKey: !!data.secretKey,
-      secretKeyType: typeof data.secretKey,
-      secretKeyLength: data.secretKey?.length,
-      secretKeyPreview: data.secretKey
-        ? `${data.secretKey.substring(0, 4)}...${data.secretKey.substring(data.secretKey.length - 4)}`
-        : 'undefined',
-      regexTest: data.secretKey ? /^[a-f0-9]{64}$/i.test(data.secretKey) : false
-    })
-    
     if (!data.secretKey || !/^[a-f0-9]{64}$/i.test(data.secretKey)) {
       if (ws) {
         ws.send(JSON.stringify({ error: 'Invalid secret key format' }))
