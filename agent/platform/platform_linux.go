@@ -4,14 +4,12 @@
 package platform
 
 import (
-	"bufio"
 	"fmt"
 	"log"
 	"net"
 	"os"
 	"os/exec"
 	"os/signal"
-	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -27,7 +25,7 @@ func init() {
 
 // LinuxPlatform implements Platform for Linux and macOS.
 type LinuxPlatform struct {
-	lastAuthLogPos int64
+	logins authLog
 }
 
 // ---------- linuxTerminal wraps a PTY file descriptor ----------
@@ -149,13 +147,15 @@ func (p *LinuxPlatform) GetOSInfo() OSInfo {
 		info.Release = hostInfo.PlatformVersion
 		info.Kernel = hostInfo.KernelVersion
 	}
-	// Try to get a nicer distro string from /etc/os-release
 	if data, err := os.ReadFile("/etc/os-release"); err == nil {
-		for _, line := range strings.Split(string(data), "\n") {
-			if strings.HasPrefix(line, "PRETTY_NAME=") {
-				info.Distro = strings.Trim(strings.TrimPrefix(line, "PRETTY_NAME="), "\"")
-			}
+		release := parseOSRelease(string(data))
+		if name := release["PRETTY_NAME"]; name != "" {
+			info.Distro = name
 		}
+		info.ID = release["ID"]
+		info.VersionID = release["VERSION_ID"]
+		info.IDLike = release["ID_LIKE"]
+		info.Codename = release["VERSION_CODENAME"]
 	}
 	return info
 }
@@ -328,131 +328,13 @@ func (p *LinuxPlatform) IntegritySkipDirs() map[string]bool {
 	}
 }
 
-func (p *LinuxPlatform) ConfigExpectations() map[string]map[string]string {
-	return map[string]map[string]string{
-		"/etc/ssh/sshd_config": {
-			"PermitRootLogin":        "no",
-			"PasswordAuthentication": "no",
-			"PermitEmptyPasswords":   "no",
-		},
-	}
-}
+func (p *LinuxPlatform) PackageFiles() *PackageFiles { return dpkgFiles("/") }
 
-func (p *LinuxPlatform) CheckAuthLogIncremental(failedLoginCounts map[string]int) []SecurityEvent {
-	var events []SecurityEvent
+func (p *LinuxPlatform) CheckConfig() ([]SecurityFinding, CheckStatus) { return CheckSSHD() }
 
-	authLogPaths := []string{
-		"/var/log/auth.log",
-		"/var/log/secure",
-		"/var/log/messages",
-	}
+func (p *LinuxPlatform) PollLogins(send func([]SecurityEvent) error) { p.logins.poll(send) }
 
-	var authLogPath string
-	for _, path := range authLogPaths {
-		if _, err := os.Stat(path); err == nil {
-			authLogPath = path
-			break
-		}
-	}
-	if authLogPath == "" {
-		return events
-	}
-
-	file, err := os.Open(authLogPath)
-	if err != nil {
-		return events
-	}
-	defer file.Close()
-
-	info, err := file.Stat()
-	if err != nil {
-		return events
-	}
-
-	// Detect log rotation
-	if info.Size() < p.lastAuthLogPos {
-		log.Printf("Auth log rotated, resetting position")
-		p.lastAuthLogPos = 0
-	}
-
-	if p.lastAuthLogPos > 0 {
-		file.Seek(p.lastAuthLogPos, 0)
-	} else {
-		if info.Size() > 51200 {
-			file.Seek(-51200, 2)
-		}
-		log.Printf("First security scan - reading recent auth log entries")
-	}
-
-	scanner := bufio.NewScanner(file)
-	newFailedLogins := make(map[string]int)
-	newRootLogins := 0
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		lineLower := strings.ToLower(line)
-
-		if strings.Contains(lineLower, "failed password") ||
-			strings.Contains(lineLower, "authentication failure") ||
-			strings.Contains(lineLower, "invalid user") {
-			ipMatch := extractIP(line)
-			if ipMatch == "" {
-				ipMatch = "unknown"
-			}
-			newFailedLogins[ipMatch]++
-		}
-
-		if strings.Contains(lineLower, "accepted") && strings.Contains(lineLower, "root") {
-			newRootLogins++
-		}
-	}
-
-	pos, _ := file.Seek(0, 1)
-	p.lastAuthLogPos = pos
-
-	for ip, newCount := range newFailedLogins {
-		failedLoginCounts[ip] += newCount
-		totalCount := failedLoginCounts[ip]
-
-		if totalCount >= 3 {
-			severity := "medium"
-			if totalCount >= 10 {
-				severity = "high"
-			}
-			if totalCount >= 50 {
-				severity = "critical"
-			}
-			fingerprint := fmt.Sprintf("failed_auth:%s", ip)
-			events = append(events, SecurityEvent{
-				Type:        "failed_auth",
-				Severity:    severity,
-				Message:     fmt.Sprintf("Multiple failed login attempts detected: %d attempts from %s", totalCount, ip),
-				Fingerprint: fingerprint,
-				Data: map[string]string{
-					"source_ip":     ip,
-					"attempt_count": fmt.Sprintf("%d", totalCount),
-				},
-			})
-			log.Printf("🔴 AUTH ALERT: %d total failed login attempts from %s (+%d new)", totalCount, ip, newCount)
-		}
-	}
-
-	if newRootLogins > 0 {
-		fingerprint := fmt.Sprintf("root_login:%d", time.Now().Unix()/300)
-		events = append(events, SecurityEvent{
-			Type:        "root_login",
-			Severity:    "medium",
-			Message:     fmt.Sprintf("Root login detected: %d login(s)", newRootLogins),
-			Fingerprint: fingerprint,
-			Data: map[string]string{
-				"login_count": fmt.Sprintf("%d", newRootLogins),
-			},
-		})
-		log.Printf("🟡 AUTH ALERT: %d root logins detected", newRootLogins)
-	}
-
-	return events
-}
+func (p *LinuxPlatform) LoginCheck() CheckStatus { return p.logins.check() }
 
 func (p *LinuxPlatform) ShutdownSignals() []os.Signal {
 	return []os.Signal{syscall.SIGINT, syscall.SIGTERM}
@@ -460,184 +342,26 @@ func (p *LinuxPlatform) ShutdownSignals() []os.Signal {
 
 // ---------- helpers ----------
 
-func extractIP(line string) string {
-	patterns := []string{
-		`from (\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})`,
-		`rhost=(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})`,
-		`(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})`,
-	}
-	for _, pattern := range patterns {
-		re := regexp.MustCompile(pattern)
-		matches := re.FindStringSubmatch(line)
-		if len(matches) > 1 {
-			return matches[1]
-		}
-	}
-	return ""
-}
-
-func collectDebPackages() ([]PackageInfo, PackageSummary, error) {
-	exec.Command("apt-get", "update", "-qq").Run()
-
-	cmd := exec.Command("dpkg-query", "-W", "-f=${Package} ${Version}\n")
-	output, err := cmd.Output()
-	if err != nil {
-		return nil, PackageSummary{}, err
-	}
-
-	statusMap := make(map[string]string)
-
-	if upgradeOutput, err := exec.Command("apt-get", "-s", "upgrade").Output(); err == nil {
-		for _, line := range strings.Split(string(upgradeOutput), "\n") {
-			line = strings.TrimSpace(line)
-			if !strings.HasPrefix(line, "Inst ") {
-				continue
-			}
-			parts := strings.Fields(line)
-			if len(parts) < 2 {
-				continue
-			}
-			status := "update_available"
-			lineLower := strings.ToLower(line)
-			if strings.Contains(lineLower, "security") {
-				status = "security_update"
-			}
-			statusMap[parts[1]] = status
-		}
-	}
-
-	if distOutput, err := exec.Command("apt-get", "-s", "dist-upgrade").Output(); err == nil {
-		for _, line := range strings.Split(string(distOutput), "\n") {
-			line = strings.TrimSpace(line)
-			if !strings.HasPrefix(line, "Inst ") {
-				continue
-			}
-			parts := strings.Fields(line)
-			if len(parts) < 2 {
-				continue
-			}
-			pkgName := parts[1]
-			if _, exists := statusMap[pkgName]; !exists {
-				status := "update_available"
-				if strings.Contains(strings.ToLower(line), "security") {
-					status = "security_update"
-				}
-				statusMap[pkgName] = status
-			} else if statusMap[pkgName] == "update_available" {
-				if strings.Contains(strings.ToLower(line), "security") {
-					statusMap[pkgName] = "security_update"
-				}
-			}
-		}
-	}
-
-	var packages []PackageInfo
-	summary := PackageSummary{}
-
-	for _, line := range strings.Split(string(output), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		parts := strings.Fields(line)
-		if len(parts) < 2 {
-			continue
-		}
-		status := statusMap[parts[0]]
-		if status == "" {
-			status = "installed"
-		} else {
-			summary.Updates++
-			if status == "security_update" {
-				summary.SecurityUpdates++
-			}
-		}
-		packages = append(packages, PackageInfo{
-			Name:    parts[0],
-			Version: parts[1],
-			Manager: "apt",
-			Status:  status,
-		})
-	}
-	summary.Total = len(packages)
-	return packages, summary, nil
-}
-
 func collectRpmPackages() ([]PackageInfo, PackageSummary, error) {
-	cmd := exec.Command("rpm", "-qa", "--queryformat", "%{NAME} %{VERSION}-%{RELEASE}\n")
+	cmd := exec.Command("rpm", "-qa", "--queryformat", "%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\t%{SOURCERPM}\t%{ARCH}\n")
 	output, err := cmd.Output()
 	if err != nil {
 		return nil, PackageSummary{}, err
 	}
 
-	var packages []PackageInfo
-	for _, line := range strings.Split(string(output), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		parts := strings.Fields(line)
-		if len(parts) < 2 {
-			continue
-		}
-		packages = append(packages, PackageInfo{
-			Name:    parts[0],
-			Version: parts[1],
-			Manager: "rpm",
-			Status:  "installed",
-		})
-	}
+	packages := parseRpmList(string(output))
 	summary := PackageSummary{Total: len(packages)}
 	return packages, summary, nil
 }
 
 func collectApkPackages() ([]PackageInfo, PackageSummary, error) {
-	cmd := exec.Command("apk", "list", "--installed")
-	output, err := cmd.Output()
+	// The database names the origin package, `apk list` output is ambiguous
+	data, err := os.ReadFile("/lib/apk/db/installed")
 	if err != nil {
-		return nil, PackageSummary{}, fmt.Errorf("apk list: %w", err)
+		return nil, PackageSummary{}, fmt.Errorf("apk database: %w", err)
 	}
 
-	var packages []PackageInfo
-	for _, line := range strings.Split(string(output), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		// Format: "package-name-1.2.3-r0 x86_64 {origin} (license) [installed]"
-		// We need to split name and version from the first field
-		fields := strings.Fields(line)
-		if len(fields) < 1 {
-			continue
-		}
-		nameVersion := fields[0]
-		// Find the last dash that separates name from version
-		idx := strings.LastIndex(nameVersion, "-")
-		if idx <= 0 {
-			continue
-		}
-		// The version part may contain a second dash (e.g., "1.2.3-r0")
-		// Find version start: scan backwards for second-to-last dash before a digit
-		name := nameVersion
-		version := ""
-		for i := len(nameVersion) - 1; i > 0; i-- {
-			if nameVersion[i] == '-' && i+1 < len(nameVersion) && nameVersion[i+1] >= '0' && nameVersion[i+1] <= '9' {
-				name = nameVersion[:i]
-				version = nameVersion[i+1:]
-				break
-			}
-		}
-		if version == "" {
-			continue
-		}
-		packages = append(packages, PackageInfo{
-			Name:    name,
-			Version: version,
-			Manager: "apk",
-			Status:  "installed",
-		})
-	}
-
+	packages := parseApkInstalled(string(data))
 	summary := PackageSummary{Total: len(packages)}
 
 	// Check for upgradable packages

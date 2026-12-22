@@ -195,9 +195,7 @@ func TestRejectedCommandIsAnswered(t *testing.T) {
 
 func TestTerminalInputKeepsItsOrder(t *testing.T) {
 	c, _ := startWireAgent(t).accept()
-	if err := c.ws.WriteJSON(map[string]interface{}{"type": "spawn_shell", "data": map[string]string{"sessionId": "t1"}}); err != nil {
-		t.Fatal(err)
-	}
+	c.sendSecure("spawn_shell", "spawn_shell", "t1", map[string]string{"sessionId": "t1"})
 	// Raw mode without echo: what `head` prints is exactly what arrived.
 	const total = 5000
 	c.sendSecure("terminal_stdin", "terminal_input", "t1",

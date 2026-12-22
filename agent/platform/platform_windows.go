@@ -30,7 +30,10 @@ func init() {
 
 // WindowsPlatform implements Platform for Windows Server and Windows 11.
 type WindowsPlatform struct {
-	lastEventTime string // tracks the last read Windows Event Log timestamp
+	lastEventTime string // last read entry of the security log
+	logins        loginTracker
+	loginMu       sync.Mutex
+	loginCheck    CheckStatus
 }
 
 // ---------- windowsTerminal: fallback without ConPTY ----------
@@ -492,50 +495,66 @@ func deduplicatePackages(pkgs []PackageInfo) []PackageInfo {
 	return result
 }
 
-func (p *WindowsPlatform) CriticalFiles() []string {
-	systemRoot := os.Getenv("SystemRoot")
-	if systemRoot == "" {
-		systemRoot = `C:\Windows`
+func windowsDir() string {
+	if dir := os.Getenv("SystemRoot"); dir != "" {
+		return dir
 	}
+	return `C:\Windows`
+}
+
+// The registry hives and event logs in System32\config change all the time
+// or are locked, so watching them only produces noise.
+func (p *WindowsPlatform) CriticalFiles() []string {
+	policy := filepath.Join(windowsDir(), `System32\GroupPolicy`)
 	return []string{
-		filepath.Join(systemRoot, `System32\config\SAM`),
-		filepath.Join(systemRoot, `System32\drivers\etc\hosts`),
-		filepath.Join(systemRoot, `System32\drivers\etc\lmhosts.sam`),
-		filepath.Join(systemRoot, `System32\GroupPolicy\Machine\Registry.pol`),
-		filepath.Join(systemRoot, `System32\GroupPolicy\User\Registry.pol`),
+		filepath.Join(windowsDir(), `System32\drivers\etc\hosts`),
+		filepath.Join(policy, `Machine\Registry.pol`),
+		filepath.Join(policy, `User\Registry.pol`),
 	}
 }
 
+// IntegrityRoots lists the places used to redirect traffic or to start
+// something automatically.
 func (p *WindowsPlatform) IntegrityRoots() []string {
-	systemRoot := os.Getenv("SystemRoot")
-	if systemRoot == "" {
-		systemRoot = `C:\Windows`
+	programData := os.Getenv("ProgramData")
+	if programData == "" {
+		programData = `C:\ProgramData`
 	}
-	return []string{
-		filepath.Join(systemRoot, `System32\config`),
-		filepath.Join(systemRoot, `System32\drivers\etc`),
+	candidates := []string{
+		filepath.Join(windowsDir(), `System32\drivers\etc`),
+		filepath.Join(windowsDir(), `System32\GroupPolicy`),
+		filepath.Join(windowsDir(), `System32\Tasks`),
+		filepath.Join(programData, `Microsoft\Windows\Start Menu\Programs\StartUp`),
 	}
+	roots := make([]string, 0, len(candidates))
+	for _, root := range candidates {
+		if fi, err := os.Stat(root); err == nil && fi.IsDir() {
+			roots = append(roots, root)
+		}
+	}
+	return roots
 }
 
 func (p *WindowsPlatform) IntegritySkipDirs() map[string]bool {
-	systemRoot := os.Getenv("SystemRoot")
-	if systemRoot == "" {
-		systemRoot = `C:\Windows`
-	}
 	return map[string]bool{
-		filepath.Join(systemRoot, "WinSxS"):          true,
-		filepath.Join(systemRoot, "Temp"):             true,
-		`C:\$Recycle.Bin`:                             true,
-		`C:\System Volume Information`:                true,
-		filepath.Join(systemRoot, "Prefetch"):         true,
-		filepath.Join(systemRoot, "SoftwareDistribution"): true,
+		// Maintained by Windows itself
+		filepath.Join(windowsDir(), `System32\Tasks\Microsoft`): true,
 	}
 }
 
-func (p *WindowsPlatform) ConfigExpectations() map[string]map[string]string {
-	// Windows doesn't have key=value config files in the same sense.
-	// We check registry values via dedicated commands in CheckAuthLogIncremental / ConfigDrift.
-	return map[string]map[string]string{}
+func (p *WindowsPlatform) PackageFiles() *PackageFiles { return nil }
+
+func (p *WindowsPlatform) CheckConfig() ([]SecurityFinding, CheckStatus) {
+	return nil, CheckStatus{Status: CheckUnavailable, Detail: "not supported on Windows", At: time.Now()}
+}
+
+func (p *WindowsPlatform) LoginCheck() CheckStatus {
+	p.loginMu.Lock()
+	defer p.loginMu.Unlock()
+	if p.loginCheck.Status == "" {
+		return CheckStatus{Status: CheckError, Detail: "starting", At: time.Now()}
+	}
+	return p.loginCheck
 }
 
 // Windows Event Log XML types for parsing wevtutil output
@@ -555,116 +574,65 @@ type eventLog struct {
 	} `xml:"EventData"`
 }
 
-func (p *WindowsPlatform) CheckAuthLogIncremental(failedLoginCounts map[string]int) []SecurityEvent {
-	var events []SecurityEvent
-
-	// Query Windows Security Event Log for failed logins (4625) and successes (4624)
-	// Use wevtutil which is available on all Windows versions
-	timeFilter := ""
-	if p.lastEventTime != "" {
-		timeFilter = fmt.Sprintf(" and TimeCreated[@SystemTime>'%s']", p.lastEventTime)
-	} else {
-		// First run: look back 1 hour
-		oneHourAgo := time.Now().Add(-1 * time.Hour).UTC().Format("2006-01-02T15:04:05.000Z")
-		timeFilter = fmt.Sprintf(" and TimeCreated[@SystemTime>'%s']", oneHourAgo)
-	}
-
-	query := fmt.Sprintf("*[System[(EventID=4625 or EventID=4624)%s]]", timeFilter)
-	cmd := exec.Command("wevtutil", "qe", "Security", "/q:"+query, "/f:xml")
-	output, err := cmd.Output()
-	if err != nil {
-		// wevtutil may require elevated privileges — log and return
+// PollLogins reads failed (4625) and administrator logins (4624) from the
+// security log.
+func (p *WindowsPlatform) PollLogins(send func([]SecurityEvent) error) {
+	status := CheckStatus{Status: CheckOK, At: time.Now()}
+	if err := p.readLogins(); err != nil {
 		log.Printf("Failed to query Windows Event Log: %v", err)
-		return events
+		status.Status, status.Detail = CheckError, "security log cannot be read"
+	}
+	p.loginMu.Lock()
+	p.loginCheck = status
+	p.loginMu.Unlock()
+	if err := p.logins.report(time.Now(), send); err != nil {
+		log.Printf("Login events could not be sent: %v", err)
+	}
+}
+
+func (p *WindowsPlatform) readLogins() error {
+	since := p.lastEventTime
+	if since == "" {
+		since = time.Now().Add(-loginWindow).UTC().Format("2006-01-02T15:04:05.000Z")
+	}
+	query := fmt.Sprintf("*[System[(EventID=4625 or EventID=4624) and TimeCreated[@SystemTime>'%s']]]", since)
+	output, err := exec.Command("wevtutil", "qe", "Security", "/q:"+query, "/f:xml").Output()
+	if err != nil {
+		return err
 	}
 
-	// Parse the XML output (may contain multiple <Event> elements)
-	rawEvents := splitXMLEvents(string(output))
-	newFailedLogins := make(map[string]int)
-	newAdminLogins := 0
-	var latestTime string
-
-	for _, rawEvent := range rawEvents {
+	for _, rawEvent := range splitXMLEvents(string(output)) {
 		var evt eventLog
 		if err := xml.Unmarshal([]byte(rawEvent), &evt); err != nil {
 			continue
 		}
-
-		timestamp := evt.System.TimeCreated.SystemTime
-		if timestamp > latestTime {
-			latestTime = timestamp
+		created := evt.System.TimeCreated.SystemTime
+		if created > p.lastEventTime {
+			p.lastEventTime = created
 		}
-
-		// Extract relevant data fields
-		dataMap := make(map[string]string)
+		at, err := time.Parse(time.RFC3339Nano, created)
+		if err != nil {
+			at = time.Now()
+		}
+		data := make(map[string]string)
 		for _, d := range evt.EventData.Data {
-			dataMap[d.Name] = d.Value
+			data[d.Name] = d.Value
 		}
-
+		source := data["IpAddress"]
+		if source == "" || source == "-" {
+			source = "local"
+		}
 		switch evt.System.EventID {
-		case 4625: // Failed login
-			ip := dataMap["IpAddress"]
-			if ip == "" || ip == "-" {
-				ip = "local"
-			}
-			newFailedLogins[ip]++
-
-		case 4624: // Successful login
-			targetUser := strings.ToLower(dataMap["TargetUserName"])
-			logonType := dataMap["LogonType"]
-			if targetUser == "administrator" && (logonType == "2" || logonType == "10") {
-				// Interactive or Remote Desktop login as Administrator
-				newAdminLogins++
+		case 4625:
+			p.logins.failed(source, at, 1)
+		case 4624:
+			// Interactive or Remote Desktop
+			if logonType := data["LogonType"]; strings.EqualFold(data["TargetUserName"], "administrator") && (logonType == "2" || logonType == "10") {
+				p.logins.admin("admin_login", "administrator", source, at)
 			}
 		}
 	}
-
-	if latestTime != "" {
-		p.lastEventTime = latestTime
-	}
-
-	// Update cumulative counts
-	for ip, newCount := range newFailedLogins {
-		failedLoginCounts[ip] += newCount
-		totalCount := failedLoginCounts[ip]
-		if totalCount >= 3 {
-			severity := "medium"
-			if totalCount >= 10 {
-				severity = "high"
-			}
-			if totalCount >= 50 {
-				severity = "critical"
-			}
-			fingerprint := fmt.Sprintf("failed_auth:%s", ip)
-			events = append(events, SecurityEvent{
-				Type:        "failed_auth",
-				Severity:    severity,
-				Message:     fmt.Sprintf("Multiple failed login attempts detected: %d attempts from %s", totalCount, ip),
-				Fingerprint: fingerprint,
-				Data: map[string]string{
-					"source_ip":     ip,
-					"attempt_count": fmt.Sprintf("%d", totalCount),
-				},
-			})
-			log.Printf("🔴 AUTH ALERT: %d total failed login attempts from %s (+%d new)", totalCount, ip, newCount)
-		}
-	}
-
-	if newAdminLogins > 0 {
-		fingerprint := fmt.Sprintf("admin_login:%d", time.Now().Unix()/300)
-		events = append(events, SecurityEvent{
-			Type:        "admin_login",
-			Severity:    "medium",
-			Message:     fmt.Sprintf("Administrator login detected: %d login(s)", newAdminLogins),
-			Fingerprint: fingerprint,
-			Data: map[string]string{
-				"login_count": fmt.Sprintf("%d", newAdminLogins),
-			},
-		})
-		log.Printf("🟡 AUTH ALERT: %d Administrator logins detected", newAdminLogins)
-	}
-
-	return events
+	return nil
 }
 
 func (p *WindowsPlatform) ShutdownSignals() []os.Signal {

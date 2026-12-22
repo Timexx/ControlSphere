@@ -38,6 +38,12 @@ type OSInfo struct {
 	Distro  string `json:"distro"`
 	Release string `json:"release"`
 	Kernel  string `json:"kernel"`
+
+	// From /etc/os-release, empty elsewhere
+	ID        string `json:"id,omitempty"`        // "debian", "ubuntu", …
+	VersionID string `json:"versionId,omitempty"` // "13", "22.04", …
+	IDLike    string `json:"idLike,omitempty"`
+	Codename  string `json:"codename,omitempty"`
 }
 
 // PackageInfo describes an installed software package.
@@ -47,6 +53,11 @@ type PackageInfo struct {
 	Manager string   `json:"manager,omitempty"`
 	Status  string   `json:"status,omitempty"`
 	CveIds  []string `json:"cveIds,omitempty"`
+
+	// Security advisories name the source package, not the binary one
+	SourceName    string `json:"sourceName,omitempty"`
+	SourceVersion string `json:"sourceVersion,omitempty"`
+	Arch          string `json:"arch,omitempty"`
 }
 
 // PackageSummary summarises a package scan result.
@@ -54,6 +65,24 @@ type PackageSummary struct {
 	Total           int `json:"total"`
 	Updates         int `json:"updates"`
 	SecurityUpdates int `json:"securityUpdates"`
+
+	// Warning explains why the update status may be out of date
+	Warning string `json:"warning,omitempty"`
+}
+
+// Results of a single security check.
+const (
+	CheckOK          = "ok"
+	CheckUnavailable = "unavailable" // cannot work on this machine
+	CheckError       = "error"       // should work, but failed
+)
+
+// CheckStatus tells whether a security check really looked at anything, so
+// that "no findings" is never mistaken for "not checked".
+type CheckStatus struct {
+	Status string    `json:"status"`
+	Detail string    `json:"detail,omitempty"`
+	At     time.Time `json:"at"`
 }
 
 // SecurityFinding represents a config drift or integrity issue.
@@ -64,6 +93,12 @@ type SecurityFinding struct {
 	Expected   string `json:"expected,omitempty"`
 	Actual     string `json:"actual,omitempty"`
 	Hash       string `json:"hash,omitempty"`
+
+	// For integrity findings: "modified", "added", "removed", or "package"
+	// for everything a package update changed
+	Kind     string   `json:"kind,omitempty"`
+	Packages []string `json:"packages,omitempty"`
+	Paths    []string `json:"paths,omitempty"`
 }
 
 // SecurityEvent represents a general security event such as a failed login.
@@ -146,18 +181,19 @@ type Platform interface {
 	// filesystem integrity walks (procfs, sysfs, etc.).
 	IntegritySkipDirs() map[string]bool
 
-	// ConfigExpectations returns per-file expected key-value pairs used to
-	// detect configuration drift (e.g. sshd_config settings).
-	ConfigExpectations() map[string]map[string]string
+	// PackageFiles returns what the package manager knows about its files, or
+	// nil if it cannot tell.
+	PackageFiles() *PackageFiles
 
-	// CheckAuthLogIncremental reads new entries from OS auth/security logs and
-	// returns security events. The implementation is responsible for tracking
-	// its own read position across calls.
-	//
-	// failedLoginCounts is a shared map tracking cumulative per-IP failed login
-	// counts — the implementation must update it and use it for threshold
-	// alerting.
-	CheckAuthLogIncremental(failedLoginCounts map[string]int) []SecurityEvent
+	// CheckConfig looks for insecure settings.
+	CheckConfig() ([]SecurityFinding, CheckStatus)
+
+	// PollLogins hands new events of the login monitoring to send. They are
+	// offered again if send fails. The first call starts the monitoring.
+	PollLogins(send func([]SecurityEvent) error)
+
+	// LoginCheck tells whether the login monitoring works.
+	LoginCheck() CheckStatus
 
 	// ---------- Signal handling ----------
 

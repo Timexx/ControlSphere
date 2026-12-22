@@ -19,10 +19,7 @@ func shellServer(t *testing.T) *wireServer {
 
 func startShell(c *wireConn, id string) {
 	c.t.Helper()
-	msg := map[string]interface{}{"type": "spawn_shell", "data": map[string]string{"sessionId": id}}
-	if err := c.ws.WriteJSON(msg); err != nil {
-		c.t.Fatal(err)
-	}
+	c.sendSecure("spawn_shell", "spawn_shell", id, map[string]string{"sessionId": id})
 }
 
 func typeInShell(c *wireConn, id, input string) {
@@ -54,6 +51,31 @@ func TestTerminalReportsExitCode(t *testing.T) {
 	typeInShell(c, "x1", "exit 5\r")
 	if m := waitShellExit(c, "x1"); m.ExitCode != 5 || m.Reason != "exited" {
 		t.Fatalf("unexpected exit %+v", m)
+	}
+}
+
+func TestUnsignedRequestsAreIgnored(t *testing.T) {
+	s := shellServer(t)
+	c, _ := s.accept()
+	for _, msg := range []interface{}{
+		map[string]interface{}{"type": "spawn_shell", "data": map[string]string{"sessionId": "u1"}},
+		map[string]interface{}{"type": "trigger_scan", "data": map[string]string{}},
+		secureMessage(t, "another-key", "spawn_shell", "spawn_shell", "u2", map[string]string{"sessionId": "u2"}),
+		secureMessage(t, "another-key", "trigger_scan", "trigger_scan", "s", map[string]string{}),
+	} {
+		if err := c.ws.WriteJSON(msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Handled in order: once this one answers, the others are done with
+	startShell(c, "u3")
+	typeInShell(c, "u3", "exit 0\r")
+	waitShellExit(c, "u3")
+	if ids := s.agent.terminals.ids(); len(ids) != 0 {
+		t.Fatalf("unsigned shells were opened: %v", ids)
+	}
+	if s.agent.scan.running {
+		t.Fatal("an unsigned request started a scan")
 	}
 }
 

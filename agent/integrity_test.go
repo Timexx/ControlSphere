@@ -1,29 +1,67 @@
 package main
 
 import (
+	"crypto/md5"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/maintainer/agent/platform"
 )
 
-// setupIntegrityTest resets the overridable globals and counts hash calls.
-func setupIntegrityTest(t *testing.T) *int {
-	t.Helper()
+// integrityRun is a watched directory with its baseline.
+type integrityRun struct {
+	t     *testing.T
+	dir   string
+	extra []string
+	base  *integrityBaseline
+	calls int
+	pkgs  *platform.PackageFiles
+}
+
+func newIntegrityRun(t *testing.T) *integrityRun {
+	r := &integrityRun{t: t, dir: t.TempDir()}
 	oldMax, oldHash, oldNow := integrityMaxFileSize, integrityHashFunc, integrityNow
-	calls := 0
 	integrityHashFunc = func(p string) (string, error) {
-		calls++
+		r.calls++
 		return computeFileHash(p)
 	}
-	t.Cleanup(func() {
-		integrityMaxFileSize, integrityHashFunc, integrityNow = oldMax, oldHash, oldNow
-	})
-	return &calls
+	t.Cleanup(func() { integrityMaxFileSize, integrityHashFunc, integrityNow = oldMax, oldHash, oldNow })
+	return r
+}
+
+// check runs one scan the way checkIntegrity does, including the way to disk.
+func (r *integrityRun) check() []SecurityFinding {
+	r.t.Helper()
+	paths := collectIntegrityPaths([]string{r.dir}, nil, r.extra)
+	result := compareIntegrity(paths, append([]string{r.dir}, r.extra...), r.base,
+		func() *platform.PackageFiles { return r.pkgs })
+	file := filepath.Join(r.t.TempDir(), "integrity.json")
+	if err := result.next.save(file); err != nil {
+		r.t.Fatal(err)
+	}
+	loaded, err := loadIntegrityBaseline(file)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.base = loaded
+	return result.findings
+}
+
+func (r *integrityRun) write(name, content string, mtime time.Time) string {
+	r.t.Helper()
+	path := filepath.Join(r.dir, name)
+	writeAt(r.t, path, content, mtime)
+	return path
 }
 
 func writeAt(t *testing.T, path, content string, mtime time.Time) {
 	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -32,127 +70,156 @@ func writeAt(t *testing.T, path, content string, mtime time.Time) {
 	}
 }
 
-func newTestAgent() *Agent {
-	return &Agent{fileHashes: make(map[string]fileHashEntry)}
-}
-
-func runCheck(a *Agent, root string, skip map[string]bool, critical []string) []SecurityFinding {
-	a.fileHashesMu.Lock()
-	defer a.fileHashesMu.Unlock()
-	return checkIntegrityPaths(collectIntegrityPathsFrom([]string{root}, skip, critical), a.fileHashes)
-}
-
-func TestIntegrityBaselineChangeUnchanged(t *testing.T) {
-	calls := setupIntegrityTest(t)
-	dir := t.TempDir()
-	f := filepath.Join(dir, "conf")
-	base := time.Now().Add(-time.Hour)
-	writeAt(t, f, "one", base)
-	a := newTestAgent()
-
-	if got := runCheck(a, dir, nil, nil); len(got) != 0 {
-		t.Fatalf("baseline must not produce findings, got %v", got)
-	}
-	if *calls != 1 {
-		t.Fatalf("expected 1 hash call, got %d", *calls)
-	}
-
-	// Unchanged: no finding, no re-hash.
-	if got := runCheck(a, dir, nil, nil); len(got) != 0 || *calls != 1 {
-		t.Fatalf("unchanged: findings=%v calls=%d", got, *calls)
-	}
-
-	// Changed content with new mtime: finding.
-	writeAt(t, f, "two", base.Add(time.Minute))
-	got := runCheck(a, dir, nil, nil)
-	if len(got) != 1 || got[0].TargetPath != f || got[0].Severity != "high" ||
-		got[0].Message != "File modified: "+f || got[0].Hash == "" {
-		t.Fatalf("expected one modified finding, got %+v", got)
-	}
-	if *calls != 2 {
-		t.Fatalf("expected 2 hash calls, got %d", *calls)
-	}
-
-	// Same change is not reported again.
-	if got := runCheck(a, dir, nil, nil); len(got) != 0 {
-		t.Fatalf("unexpected repeat findings %v", got)
+func expectOne(t *testing.T, got []SecurityFinding, kind, path, message string) {
+	t.Helper()
+	if len(got) != 1 || got[0].Kind != kind || got[0].TargetPath != path || got[0].Message != message || got[0].Severity != "high" {
+		t.Fatalf("expected %q, got %+v", message, got)
 	}
 }
 
-func TestIntegrityRehashAfter24h(t *testing.T) {
-	calls := setupIntegrityTest(t)
-	dir := t.TempDir()
-	f := filepath.Join(dir, "conf")
+func TestIntegrityModifiedAddedRemoved(t *testing.T) {
+	r := newIntegrityRun(t)
+	past := time.Now().Add(-time.Hour)
+	conf := r.write("conf", "one", past)
+
+	if got := r.check(); len(got) != 0 {
+		t.Fatalf("the first run must not report anything, got %v", got)
+	}
+	if got := r.check(); len(got) != 0 || r.calls != 1 {
+		t.Fatalf("unchanged: findings=%v hash calls=%d", got, r.calls)
+	}
+
+	r.write("conf", "two", past.Add(time.Minute))
+	expectOne(t, r.check(), "modified", conf, "File modified: "+conf)
+	if got := r.check(); len(got) != 0 {
+		t.Fatalf("reported twice: %v", got)
+	}
+
+	added := r.write("sub dir/new file", "x", past)
+	expectOne(t, r.check(), "added", added, "File added: "+added)
+
+	os.Remove(added)
+	expectOne(t, r.check(), "removed", added, "File removed: "+added)
+	if got := r.check(); len(got) != 0 {
+		t.Fatalf("reported twice: %v", got)
+	}
+}
+
+func TestIntegrityNewCriticalFile(t *testing.T) {
+	r := newIntegrityRun(t)
+	keys := filepath.Join(t.TempDir(), "authorized_keys")
+	r.extra = []string{keys}
+	r.write("conf", "one", time.Now())
+	r.check()
+	writeAt(t, keys, "ssh-ed25519 AAAA", time.Now())
+	expectOne(t, r.check(), "added", keys, "File added: "+keys)
+}
+
+// A new agent version may watch more directories; their content is not new.
+func TestIntegrityNewRootIsNotReported(t *testing.T) {
+	r := newIntegrityRun(t)
+	r.write("conf", "one", time.Now())
+	r.check()
+	other := t.TempDir()
+	writeAt(t, filepath.Join(other, "tool"), "x", time.Now())
+	paths := collectIntegrityPaths([]string{r.dir, other}, nil, nil)
+	got := compareIntegrity(paths, []string{r.dir, other}, r.base, func() *platform.PackageFiles { return nil })
+	if len(got.findings) != 0 {
+		t.Fatalf("got %+v", got.findings)
+	}
+}
+
+func TestIntegrityRehashFindsForgedTime(t *testing.T) {
+	r := newIntegrityRun(t)
 	mtime := time.Now().Add(-time.Hour)
-	writeAt(t, f, "aaa", mtime)
-	a := newTestAgent()
-	runCheck(a, dir, nil, nil)
+	f := r.write("conf", "aaa", mtime)
+	r.check()
 
-	// Content changed but size and mtime forged to be identical.
-	writeAt(t, f, "bbb", mtime)
-	if got := runCheck(a, dir, nil, nil); len(got) != 0 || *calls != 1 {
-		t.Fatalf("within 24h cache is trusted: findings=%v calls=%d", got, *calls)
+	r.write("conf", "bbb", mtime)
+	if got := r.check(); len(got) != 0 {
+		t.Fatalf("the hash is trusted for a day, got %v", got)
 	}
-
 	integrityNow = func() time.Time { return time.Now().Add(25 * time.Hour) }
-	got := runCheck(a, dir, nil, nil)
-	if len(got) != 1 || got[0].TargetPath != f {
-		t.Fatalf("expected finding after forced rehash, got %v", got)
-	}
+	expectOne(t, r.check(), "modified", f, "File modified: "+f)
 }
 
-func TestIntegrityRemovedFile(t *testing.T) {
-	setupIntegrityTest(t)
-	dir := t.TempDir()
-	f := filepath.Join(dir, "conf")
-	writeAt(t, f, "x", time.Now().Add(-time.Hour))
-	a := newTestAgent()
-	runCheck(a, dir, nil, nil)
-
-	os.Remove(f)
-	got := runCheck(a, dir, nil, nil)
-	if len(got) != 1 || got[0].Message != "File removed: "+f || got[0].Severity != "high" {
-		t.Fatalf("expected removed finding, got %+v", got)
-	}
-	if len(a.fileHashes) != 0 {
-		t.Fatal("removed file must be dropped from cache")
-	}
-}
-
-func TestIntegritySkipsLargeFiles(t *testing.T) {
-	calls := setupIntegrityTest(t)
+func TestIntegrityLargeFilesAreComparedByTime(t *testing.T) {
+	r := newIntegrityRun(t)
 	integrityMaxFileSize = 10
-	dir := t.TempDir()
 	mtime := time.Now().Add(-time.Hour)
-	writeAt(t, filepath.Join(dir, "big"), "0123456789ABCDEF", mtime)
-	writeAt(t, filepath.Join(dir, "small"), "ok", mtime)
-	a := newTestAgent()
-
-	runCheck(a, dir, nil, nil)
-	if *calls != 1 {
-		t.Fatalf("only the small file may be hashed, calls=%d", *calls)
+	big := r.write("big", "0123456789ABCDEF", mtime)
+	r.check()
+	if r.calls != 0 {
+		t.Fatalf("hashed %d times", r.calls)
 	}
-	if _, ok := a.fileHashes[filepath.Join(dir, "big")]; ok {
-		t.Fatal("large file must not be in cache")
+	r.write("big", "0123456789ABCDEF", mtime.Add(time.Minute))
+	expectOne(t, r.check(), "modified", big, "File modified: "+big)
+}
+
+func TestIntegrityPackageUpdatesAreSummedUp(t *testing.T) {
+	r := newIntegrityRun(t)
+	past := time.Now().Add(-time.Hour)
+	names := []string{"a", "b", "gone"}
+	for _, name := range names {
+		r.write(name, "old "+name, past)
+	}
+	index := func(content map[string]string) *platform.PackageFiles {
+		files := map[string]string{}
+		for name, text := range content {
+			files[filepath.Join(r.dir, name)] = fmt.Sprintf("%x", md5.Sum([]byte(text)))
+		}
+		return platform.NewPackageFiles("tool", files)
+	}
+	r.pkgs = index(map[string]string{"a": "old a", "b": "old b", "gone": "old gone"})
+	r.check()
+
+	// a and new come from the update, b was changed by someone else
+	r.pkgs = index(map[string]string{"a": "new a", "b": "new b", "new": "new"})
+	r.write("a", "new a", time.Now())
+	r.write("new", "new", time.Now())
+	b := r.write("b", "evil", time.Now())
+	os.Remove(filepath.Join(r.dir, "gone"))
+
+	got := r.check()
+	if len(got) != 2 {
+		t.Fatalf("got %+v", got)
+	}
+	expectOne(t, got[:1], "modified", b, "File modified: "+b)
+	if s := got[1]; s.Kind != "package" || s.Severity != "low" || len(s.Paths) != 3 ||
+		s.Message != "3 files changed by package updates: tool" {
+		t.Fatalf("summary: %+v", s)
 	}
 }
 
-func TestIntegritySkipDirsAndCritical(t *testing.T) {
-	setupIntegrityTest(t)
+// Removing a file that still belongs to a package is not an update.
+func TestIntegrityRemovedPackageFile(t *testing.T) {
+	r := newIntegrityRun(t)
+	f := r.write("a", "x", time.Now())
+	r.pkgs = platform.NewPackageFiles("tool", map[string]string{f: "0"})
+	r.check()
+	os.Remove(f)
+	expectOne(t, r.check(), "removed", f, "File removed: "+f)
+}
+
+func TestIntegrityDamagedBaseline(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "integrity.json")
+	if b, err := loadIntegrityBaseline(path); b != nil || err != nil {
+		t.Fatalf("missing file: %v %v", b, err)
+	}
+	os.WriteFile(path, []byte("{"), 0o600)
+	if b, err := loadIntegrityBaseline(path); b != nil || err == nil {
+		t.Fatalf("damaged file: %v %v", b, err)
+	}
+}
+
+func TestIntegritySkipDirs(t *testing.T) {
 	dir := t.TempDir()
 	skip := filepath.Join(dir, "skipme")
-	if err := os.Mkdir(skip, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	mtime := time.Now().Add(-time.Hour)
-	writeAt(t, filepath.Join(skip, "a"), "a", mtime)
-	writeAt(t, filepath.Join(dir, "b"), "b", mtime)
-	outside := filepath.Join(t.TempDir(), "crit")
-	writeAt(t, outside, "c", mtime)
-
-	paths := collectIntegrityPathsFrom([]string{dir, filepath.Join(dir, "missing-root")},
-		map[string]bool{skip: true}, []string{outside, filepath.Join(dir, "b")})
+	writeAt(t, filepath.Join(skip, "a"), "a", time.Now())
+	b := filepath.Join(dir, "b")
+	writeAt(t, b, "b", time.Now())
+	paths := collectIntegrityPaths([]string{dir, filepath.Join(dir, "missing")}, map[string]bool{skip: true}, []string{b, "/critical"})
 	if len(paths) != 2 {
-		t.Fatalf("expected b and critical file once each, got %v", paths)
+		t.Fatalf("expected b and the critical file once each, got %v", paths)
 	}
 }

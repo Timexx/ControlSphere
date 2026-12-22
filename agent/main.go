@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -10,8 +9,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
-	"io/fs"
 	"log"
 	"net/http"
 	"net/url"
@@ -163,20 +160,6 @@ type AuditEvent struct {
 	Timestamp time.Time `json:"timestamp,omitempty"`
 }
 
-type PackageInfo = platform.PackageInfo
-type ScanSummary = platform.PackageSummary
-type SecurityFinding = platform.SecurityFinding
-type SecurityEvent = platform.SecurityEvent
-
-type ScanPayload struct {
-	MachineID         string            `json:"machineId"`
-	Packages          []PackageInfo     `json:"packages"`
-	Summary           ScanSummary       `json:"summary"`
-	ConfigFindings    []SecurityFinding `json:"configFindings,omitempty"`
-	IntegrityFindings []SecurityFinding `json:"integrityFindings,omitempty"`
-	Events            []SecurityEvent   `json:"events,omitempty"`
-}
-
 type Agent struct {
 	config    Config
 	link      link
@@ -187,23 +170,7 @@ type Agent struct {
 	httpClient *http.Client
 	shutdownCh chan struct{} // signals graceful shutdown (e.g. update)
 
-	packageScanMu   sync.Mutex
-	lastPackageScan time.Time
-
-	scanProgressMu sync.Mutex
-	scanStartedAt  time.Time
-	
-	// Security monitoring state
-	fileHashes         map[string]fileHashEntry // Hash cache for integrity monitoring
-	fileHashesMu       sync.Mutex
-	
-	// Track reported events to avoid duplicates
-	reportedEvents     map[string]time.Time // fingerprint -> last reported time
-	reportedEventsMu   sync.Mutex
-	
-	// Track cumulative failed login counts per IP (persists across scans)
-	failedLoginCounts  map[string]int // IP -> total count
-	failedLoginsMu     sync.Mutex
+	scan scanState
 
 	// Nonces of verified secure messages (replay protection)
 	seenNonces   map[string]time.Time
@@ -320,48 +287,6 @@ func (a *Agent) httpBaseURL() string {
 	return base
 }
 
-// sendScanProgress posts live scan progress to the server so the UI can render ETA and phase
-func (a *Agent) sendScanProgress(phase string, percent int, etaSeconds int64) {
-	if a.machineID() == "" {
-		return
-	}
-	base := a.httpBaseURL()
-	if base == "" {
-		return
-	}
-
-	payload := map[string]interface{}{
-		"machineId":  a.machineID(),
-		"phase":      phase,
-		"progress":   percent,
-		"etaSeconds": etaSeconds,
-		"startedAt":  a.scanStartedAt.Format(time.RFC3339),
-	}
-
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return
-	}
-
-	req, err := http.NewRequest("POST", fmt.Sprintf("%s/api/agent/scan/progress", base), bytes.NewBuffer(data))
-	if err != nil {
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Agent-Secret", a.config.SecretKey)
-
-	a.httpMu.Lock()
-	client := a.httpClient
-	a.httpMu.Unlock()
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return
-	}
-	defer resp.Body.Close()
-	io.Copy(io.Discard, resp.Body)
-}
-
 func (a *Agent) emitAudit(event AuditEvent) {
 	go a.sendAudit([]AuditEvent{event})
 }
@@ -374,217 +299,13 @@ func (a *Agent) sendAudit(events []AuditEvent) {
 		return
 	}
 
-	base := a.httpBaseURL()
-	if base == "" {
-		return
-	}
-
-	payload := map[string]interface{}{
+	err := a.post("/api/agent/audit", map[string]interface{}{
 		"machineId": a.machineID(),
 		"events":    events,
-	}
-
-	data, err := json.Marshal(payload)
+	}, 30*time.Second)
 	if err != nil {
-		log.Printf("Failed to marshal audit events: %v", err)
-		return
+		log.Printf("Audit events could not be sent: %v", err)
 	}
-
-	req, err := http.NewRequest("POST", fmt.Sprintf("%s/api/agent/audit", base), bytes.NewBuffer(data))
-	if err != nil {
-		log.Printf("Failed to build audit request: %v", err)
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Agent-Secret", a.config.SecretKey)
-
-	a.httpMu.Lock()
-	client := a.httpClient
-	a.httpMu.Unlock()
-
-	resp, err := client.Do(req)
-	if err != nil {
-		log.Printf("Audit request failed: %v", err)
-		return
-	}
-	defer resp.Body.Close()
-	io.Copy(io.Discard, resp.Body)
-
-	if resp.StatusCode >= 300 {
-		log.Printf("Audit request returned status %d", resp.StatusCode)
-	}
-}
-
-func (a *Agent) sendPackageScan(packages []PackageInfo, summary ScanSummary, configFindings []SecurityFinding, integrityFindings []SecurityFinding, events []SecurityEvent) {
-	if a.machineID() == "" {
-		return
-	}
-
-	a.sendScanProgress("finalizing", 100, 0)
-
-	base := a.httpBaseURL()
-	if base == "" {
-		return
-	}
-
-	payload := ScanPayload{
-		MachineID:         a.machineID(),
-		Packages:          packages,
-		Summary:           summary,
-		ConfigFindings:    configFindings,
-		IntegrityFindings: integrityFindings,
-		Events:            events,
-	}
-
-	data, err := json.Marshal(payload)
-	if err != nil {
-		log.Printf("Failed to marshal package scan: %v", err)
-		return
-	}
-
-	req, err := http.NewRequest("POST", fmt.Sprintf("%s/api/agent/scan", base), bytes.NewBuffer(data))
-	if err != nil {
-		log.Printf("Failed to build scan request: %v", err)
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Agent-Secret", a.config.SecretKey)
-
-	a.httpMu.Lock()
-	client := a.httpClient
-	a.httpMu.Unlock()
-
-	resp, err := client.Do(req)
-	if err != nil {
-		log.Printf("Scan request failed: %v", err)
-		return
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-
-	if resp.StatusCode >= 300 {
-		log.Printf("Scan request returned status %d: %s", resp.StatusCode, string(body))
-		return
-	}
-
-	// Log successful scan with event details
-	log.Printf("✅ Scan sent successfully: %d packages, %d config findings, %d integrity findings, %d security events", 
-		len(packages), len(configFindings), len(integrityFindings), len(events))
-
-	if len(body) > 0 {
-		log.Printf("Scan response: %s", string(body))
-	}
-}
-
-// SecurityEventPayload for sending security events separately
-type SecurityEventPayload struct {
-	MachineID string          `json:"machineId"`
-	Events    []SecurityEvent `json:"events"`
-}
-
-// checkAndReportSecurityEvents checks for new security events and reports them immediately
-func (a *Agent) checkAndReportSecurityEvents() {
-	if a.machineID() == "" {
-		return
-	}
-
-	// Check auth logs for new events
-	events := a.checkAuthLogIncremental()
-	
-	if len(events) == 0 {
-		return
-	}
-
-	log.Printf("🔍 Found %d potential security events to report", len(events))
-
-	// Filter out already reported events (within last hour)
-	a.reportedEventsMu.Lock()
-	newEvents := []SecurityEvent{}
-	now := time.Now()
-	
-	for _, evt := range events {
-		lastReported, exists := a.reportedEvents[evt.Fingerprint]
-		// Report if never reported or if more than 1 hour since last report
-		if !exists || now.Sub(lastReported) > time.Hour {
-			newEvents = append(newEvents, evt)
-			a.reportedEvents[evt.Fingerprint] = now
-			log.Printf("  → Will report: %s (fingerprint: %s)", evt.Message, evt.Fingerprint)
-		} else {
-			log.Printf("  → Skipping (already reported %v ago): %s", now.Sub(lastReported), evt.Fingerprint)
-		}
-	}
-	
-	// Cleanup old entries (older than 24 hours)
-	for fp, t := range a.reportedEvents {
-		if now.Sub(t) > 24*time.Hour {
-			delete(a.reportedEvents, fp)
-		}
-	}
-	a.reportedEventsMu.Unlock()
-
-	if len(newEvents) == 0 {
-		log.Printf("  → No new events to report (all already reported)")
-		return
-	}
-
-	log.Printf("🔔 Reporting %d new security events", len(newEvents))
-	a.sendSecurityEvents(newEvents)
-}
-
-// sendSecurityEvents sends security events to the server immediately
-func (a *Agent) sendSecurityEvents(events []SecurityEvent) {
-	base := a.httpBaseURL()
-	if base == "" {
-		return
-	}
-
-	payload := SecurityEventPayload{
-		MachineID: a.machineID(),
-		Events:    events,
-	}
-
-	data, err := json.Marshal(payload)
-	if err != nil {
-		log.Printf("Failed to marshal security events: %v", err)
-		return
-	}
-
-	req, err := http.NewRequest("POST", fmt.Sprintf("%s/api/agent/security-events", base), bytes.NewBuffer(data))
-	if err != nil {
-		log.Printf("Failed to build security events request: %v", err)
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Agent-Secret", a.config.SecretKey)
-
-	a.httpMu.Lock()
-	client := a.httpClient
-	a.httpMu.Unlock()
-
-	resp, err := client.Do(req)
-	if err != nil {
-		log.Printf("Security events request failed: %v", err)
-		return
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-
-	if resp.StatusCode >= 300 {
-		log.Printf("Security events request returned status %d: %s", resp.StatusCode, string(body))
-		return
-	}
-
-	log.Printf("✅ Security events sent: %d events", len(events))
-}
-
-// checkAuthLogIncremental delegates to the platform-specific implementation
-// which reads new entries from the OS auth/security log and returns events
-// with fingerprints. The platform tracks its own read position internally.
-func (a *Agent) checkAuthLogIncremental() []SecurityEvent {
-	a.failedLoginsMu.Lock()
-	events := platform.Current.CheckAuthLogIncremental(a.failedLoginCounts)
-	a.failedLoginsMu.Unlock()
-	return events
 }
 
 func main() {
@@ -645,9 +366,6 @@ func runAgent() {
 	agent := &Agent{
 		config:            config,
 		httpClient:        &http.Client{Timeout: 30 * time.Second},
-		fileHashes:        make(map[string]fileHashEntry),
-		reportedEvents:    make(map[string]time.Time),
-		failedLoginCounts: make(map[string]int),
 		shutdownCh:        make(chan struct{}),
 		seenNonces:        make(map[string]time.Time),
 		pending:           pending,
@@ -832,7 +550,7 @@ func (a *Agent) register() error {
 		Type:         "register",
 		Hostname:     hostname,
 		IP:           ip,
-		OSInfo:       OSInfo{Distro: osInfo.Distro, Release: osInfo.Release, Kernel: osInfo.Kernel},
+		OSInfo:       osInfo,
 		SecretKey:    a.config.SecretKey,
 		Platform:     runtime.GOOS,
 		AgentVersion: Version,
@@ -858,7 +576,7 @@ func (a *Agent) run() error {
 
 	watchConnection(ctx, conn)
 	every(ctx, 5*time.Second, a.sendHeartbeat)
-	every(ctx, 10*time.Second, a.checkAndReportSecurityEvents)
+	every(ctx, 10*time.Second, a.reportLogins)
 
 	// Messages are handled strictly one after the other, otherwise keystrokes
 	// overtake each other. Handlers must not block.
@@ -905,7 +623,7 @@ func (a *Agent) sendHeartbeat() {
 		log.Printf("Failed to send heartbeat: %v", err)
 	}
 
-	a.maybeRunPackageScan()
+	a.startScan(true)
 }
 
 func (a *Agent) handleMessage(msg Message) {
@@ -956,10 +674,12 @@ func (a *Agent) handleMessage(msg Message) {
 
 	case "spawn_shell":
 		var data SpawnShellData
-		if err := json.Unmarshal(msg.Data, &data); err != nil {
-			log.Printf("Failed to unmarshal spawn_shell: %v", err)
+		envelope, err := a.openSecure(msg, "spawn_shell", &data)
+		if err != nil {
+			log.Printf("⚠️ Rejected spawn_shell: %v", err)
 			return
 		}
+		data.SessionID = envelope.SessionID
 		a.spawnShell(data)
 
 	case "terminal_stdin":
@@ -992,11 +712,12 @@ func (a *Agent) handleMessage(msg Message) {
 		a.terminalClose(envelope.SessionID)
 
 	case "trigger_scan":
-		// Immediate security scan triggered by server
+		if _, err := a.openSecure(msg, "trigger_scan", &struct{}{}); err != nil {
+			log.Printf("⚠️ Rejected trigger_scan: %v", err)
+			return
+		}
 		log.Printf("Security scan triggered by server")
-		// Don't reset auth log position - server handles deduplication
-		// This prevents re-sending old events that are already tracked
-		go a.runPackageScan()
+		a.startScan(false)
 
 	default:
 		if msg.Error != "" {
@@ -1056,64 +777,6 @@ func (a *Agent) rejectCommand(msg Message, cause error) {
 		return
 	}
 	a.respond(data.CommandID, "", true, 1, reason)
-}
-
-func (a *Agent) maybeRunPackageScan() {
-	a.packageScanMu.Lock()
-	defer a.packageScanMu.Unlock()
-
-	if time.Since(a.lastPackageScan) < 30*time.Minute {
-		return
-	}
-	a.lastPackageScan = time.Now()
-
-	go a.runPackageScan()
-}
-
-func (a *Agent) runPackageScan() {
-	a.scanProgressMu.Lock()
-	a.scanStartedAt = time.Now()
-	a.scanProgressMu.Unlock()
-
-	a.sendScanProgress("inventory", 5, 0)
-
-	pkgs, summary, err := platform.Current.CollectPackages()
-	if err != nil {
-		log.Printf("Package collection failed (continuing with security checks): %v", err)
-		pkgs = []platform.PackageInfo{}
-		summary = platform.PackageSummary{}
-	}
-
-	eta := func(completedSteps int) int64 {
-		a.scanProgressMu.Lock()
-		defer a.scanProgressMu.Unlock()
-		if completedSteps == 0 {
-			return 20
-		}
-		elapsed := time.Since(a.scanStartedAt)
-		avg := elapsed / time.Duration(completedSteps)
-		remaining := avg * time.Duration(4-completedSteps)
-		if remaining < 2*time.Second {
-			remaining = 2 * time.Second
-		}
-		return int64(remaining.Seconds())
-	}
-
-	a.sendScanProgress("inventory", 25, eta(1))
-
-	// Collect security findings
-	integrityFindings := a.checkFileIntegrity()
-	a.sendScanProgress("integrity", 50, eta(2))
-
-	configFindings := a.checkConfigDrift()
-	a.sendScanProgress("config", 75, eta(3))
-
-	authEvents := a.checkAuthLog()
-
-	log.Printf("Security scan: %d packages, %d integrity findings, %d config findings, %d auth events",
-		len(pkgs), len(integrityFindings), len(configFindings), len(authEvents))
-
-	a.sendPackageScan(pkgs, summary, configFindings, integrityFindings, authEvents)
 }
 
 func collectMetrics() Metrics {
@@ -1191,263 +854,3 @@ func collectDiskMetrics() []DiskInfo {
 	
 	return disks
 }
-
-// ==================== SECURITY MONITORING ====================
-
-// computeFileHash computes SHA256 hash of a file
-func computeFileHash(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("%x", h.Sum(nil)), nil
-}
-
-const (
-	// integrityMaxFileSizeDefault: files larger than this are not hashed.
-	integrityMaxFileSizeDefault int64 = 64 << 20
-	// integrityRehashInterval: even if size+mtime are unchanged, a file is
-	// re-hashed when its last real hash is older than this (detects mtime forgery).
-	integrityRehashInterval = 24 * time.Hour
-)
-
-// Overridable for tests.
-var (
-	integrityMaxFileSize = integrityMaxFileSizeDefault
-	integrityHashFunc    = computeFileHash
-	integrityNow         = time.Now
-)
-
-// fileHashEntry is the per-path integrity cache entry.
-type fileHashEntry struct {
-	size     int64
-	modTime  time.Time
-	hash     string
-	hashedAt time.Time
-}
-
-// collectIntegrityPaths collects the files to monitor using the platform configuration.
-func collectIntegrityPaths() []string {
-	return collectIntegrityPathsFrom(
-		platform.Current.IntegrityRoots(),
-		platform.Current.IntegritySkipDirs(),
-		platform.Current.CriticalFiles(),
-	)
-}
-
-// collectIntegrityPathsFrom walks the given roots (excluding skip dirs) and always adds the critical files.
-func collectIntegrityPathsFrom(integrityRoots []string, integritySkipDirs map[string]bool, criticalFiles []string) []string {
-	var paths []string
-	seen := make(map[string]bool)
-
-	for _, root := range integrityRoots {
-		filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return nil
-			}
-
-			// Skip known virtual/ephemeral directories
-			if d.IsDir() {
-				if integritySkipDirs[path] {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-
-			// Skip symlinks to avoid loops
-			if d.Type()&os.ModeSymlink != 0 {
-				return nil
-			}
-
-			// Only include regular files
-			info, err := d.Info()
-			if err != nil || !info.Mode().IsRegular() {
-				return nil
-			}
-
-			if !seen[path] {
-				seen[path] = true
-				paths = append(paths, path)
-			}
-			return nil
-		})
-	}
-
-	// Always include the critical set to ensure they are monitored even if permissions block traversal
-	for _, p := range criticalFiles {
-		if !seen[p] {
-			seen[p] = true
-			paths = append(paths, p)
-		}
-	}
-
-	return paths
-}
-
-// checkFileIntegrity monitors critical system files for changes
-func (a *Agent) checkFileIntegrity() []SecurityFinding {
-	a.fileHashesMu.Lock()
-	defer a.fileHashesMu.Unlock()
-
-	return checkIntegrityPaths(collectIntegrityPaths(), a.fileHashes)
-}
-
-// checkIntegrityPaths compares the given paths against the cache (which it updates)
-// and returns findings for modified and removed files. The caller must hold the lock.
-func checkIntegrityPaths(paths []string, cache map[string]fileHashEntry) []SecurityFinding {
-	var findings []SecurityFinding
-	now := integrityNow()
-
-	for _, path := range paths {
-		info, err := os.Stat(path)
-		if err != nil || !info.Mode().IsRegular() {
-			// File doesn't exist or not readable - skip
-			continue
-		}
-		if info.Size() > integrityMaxFileSize {
-			// Too large to hash cheaply - skip
-			continue
-		}
-
-		previous, exists := cache[path]
-		if exists && previous.size == info.Size() && previous.modTime.Equal(info.ModTime()) &&
-			now.Sub(previous.hashedAt) < integrityRehashInterval {
-			// Unchanged by size+mtime and hash is fresh: reuse stored hash
-			continue
-		}
-
-		currentHash, err := integrityHashFunc(path)
-		if err != nil {
-			// File doesn't exist or not readable - skip
-			continue
-		}
-		if exists && previous.hash != currentHash {
-			findings = append(findings, SecurityFinding{
-				TargetPath: path,
-				Message:    fmt.Sprintf("File modified: %s", path),
-				Severity:   "high",
-				Expected:   previous.hash[:16] + "...",
-				Actual:     currentHash[:16] + "...",
-				Hash:       currentHash,
-			})
-			log.Printf("🔴 INTEGRITY ALERT: %s has been modified!", path)
-		}
-		// Update stored hash
-		cache[path] = fileHashEntry{
-			size:     info.Size(),
-			modTime:  info.ModTime(),
-			hash:     currentHash,
-			hashedAt: now,
-		}
-	}
-
-	// Detect deletions
-	for storedPath := range cache {
-		if _, err := os.Stat(storedPath); err != nil && os.IsNotExist(err) {
-			findings = append(findings, SecurityFinding{
-				TargetPath: storedPath,
-				Message:    fmt.Sprintf("File removed: %s", storedPath),
-				Severity:   "high",
-			})
-			delete(cache, storedPath)
-		}
-	}
-
-	return findings
-}
-
-// checkConfigDrift checks for configuration drift from expected values
-func (a *Agent) checkConfigDrift() []SecurityFinding {
-	var findings []SecurityFinding
-
-	for filePath, expectedValues := range platform.Current.ConfigExpectations() {
-		content, err := os.ReadFile(filePath)
-		if err != nil {
-			continue
-		}
-
-		lines := strings.Split(string(content), "\n")
-		actualValues := make(map[string]string)
-
-		for _, line := range lines {
-			line = strings.TrimSpace(line)
-			if line == "" || strings.HasPrefix(line, "#") {
-				continue
-			}
-
-			parts := strings.Fields(line)
-			if len(parts) >= 2 {
-				actualValues[parts[0]] = parts[1]
-			}
-		}
-
-		for key, expected := range expectedValues {
-			actual, exists := actualValues[key]
-			if !exists {
-				// Setting not found - might be using default
-				continue
-			}
-
-			if !strings.EqualFold(actual, expected) {
-				severity := "medium"
-				if key == "PermitRootLogin" && strings.EqualFold(actual, "yes") {
-					severity = "critical"
-				}
-
-				findings = append(findings, SecurityFinding{
-					TargetPath: filePath,
-					Message:    fmt.Sprintf("Config drift detected: %s = %s (expected: %s)", key, actual, expected),
-					Severity:   severity,
-					Expected:   expected,
-					Actual:     actual,
-				})
-				log.Printf("🟡 CONFIG DRIFT: %s in %s (actual: %s, expected: %s)", key, filePath, actual, expected)
-			}
-		}
-	}
-
-	return findings
-}
-
-// checkAuthLog monitors authentication logs for security events (used by package scan)
-// This uses the cumulative failed login counts to generate events
-func (a *Agent) checkAuthLog() []SecurityEvent {
-	var events []SecurityEvent
-
-	// Use cumulative counts from the security monitoring
-	a.failedLoginsMu.Lock()
-	for ip, totalCount := range a.failedLoginCounts {
-		if totalCount >= 3 {
-			severity := "medium"
-			if totalCount >= 10 {
-				severity = "high"
-			}
-			if totalCount >= 50 {
-				severity = "critical"
-			}
-
-			fingerprint := fmt.Sprintf("failed_auth:%s", ip)
-			events = append(events, SecurityEvent{
-				Type:        "failed_auth",
-				Severity:    severity,
-				Message:     fmt.Sprintf("Multiple failed login attempts detected: %d attempts from %s", totalCount, ip),
-				Fingerprint: fingerprint,
-				Data: map[string]string{
-					"source_ip":     ip,
-					"attempt_count": fmt.Sprintf("%d", totalCount),
-					"fingerprint":   fingerprint,
-				},
-			})
-		}
-	}
-	a.failedLoginsMu.Unlock()
-
-	return events
-}
-

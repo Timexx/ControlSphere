@@ -13,13 +13,10 @@ func startWireAgent(t *testing.T) *wireServer {
 	t.Helper()
 	s := newWireServer(t)
 	a := &Agent{
-		config:            Config{ServerURL: s.url, SecretKey: wireKey},
-		httpClient:        &http.Client{Timeout: 5 * time.Second},
-		fileHashes:        map[string]fileHashEntry{},
-		reportedEvents:    map[string]time.Time{},
-		failedLoginCounts: map[string]int{},
-		seenNonces:        map[string]time.Time{},
-		lastPackageScan:   time.Now(), // no real scan during tests
+		config:     Config{ServerURL: s.url, SecretKey: wireKey},
+		httpClient: &http.Client{Timeout: 5 * time.Second},
+		seenNonces: map[string]time.Time{},
+		scan:       scanState{next: time.Now().Add(time.Hour)}, // no real scan during tests
 	}
 	s.agent = a
 	done := make(chan struct{})
