@@ -15,8 +15,6 @@ import (
 // brokenPlatform cannot read its packages.
 type brokenPlatform struct{ platform.Platform }
 
-	return platform.OSInfo{ID: "debian", VersionID: "13"}
-}
 func (brokenPlatform) CollectPackages() ([]platform.PackageInfo, platform.PackageSummary, error) {
 	return nil, platform.PackageSummary{}, errors.New("database is locked")
 }
