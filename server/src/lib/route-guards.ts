@@ -70,6 +70,6 @@ export async function guardMachineAccess(
 /**
  * Require an authenticated session with at least the given role level (no machine check).
  */
-export async function guardRole(level: 'write' | 'admin'): Promise<GuardResult> {
+export async function guardRole(level: MachineAccessLevel): Promise<GuardResult> {
   return resolveUser(level)
 }

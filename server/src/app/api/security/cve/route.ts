@@ -7,6 +7,8 @@ import { guardRole } from '@/lib/route-guards'
 export const dynamic = 'force-dynamic'
 
 export async function GET() {
+  const guard = await guardRole('read')
+  if (!guard.ok) return guard.response
   try {
     const state = await getCveMirrorState()
     const totalCves = await prisma.cve.count()

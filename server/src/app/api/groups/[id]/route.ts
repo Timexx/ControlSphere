@@ -1,11 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
+import { guardRole } from '@/lib/route-guards'
 import { orchestrator } from '@/lib/orchestrator'
 
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const guard = await guardRole('write')
+  if (!guard.ok) return guard.response
   const { id } = await params
   try {
     const group = await prisma.group.findUnique({

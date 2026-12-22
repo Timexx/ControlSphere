@@ -1,9 +1,12 @@
 import { NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
+import { guardRole } from '@/lib/route-guards'
 
 export const dynamic = 'force-dynamic'
 
 export async function GET() {
+  const guard = await guardRole('read')
+  if (!guard.ok) return guard.response
   try {
     const config = await prisma.serverConfig.findUnique({ where: { id: 'global' } })
     return NextResponse.json({ serverUrl: config?.serverUrl ?? null })
@@ -13,7 +16,10 @@ export async function GET() {
   }
 }
 
+// The URL ends up in the agent install commands, so only admins may change it.
 export async function POST(request: Request) {
+  const guard = await guardRole('admin')
+  if (!guard.ok) return guard.response
   try {
     const body = await request.json()
     const { serverUrl } = body

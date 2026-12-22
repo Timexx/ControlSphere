@@ -1,10 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
+import { guardRole } from '@/lib/route-guards'
 import { orchestrator } from '@/lib/orchestrator'
 
 export const dynamic = 'force-dynamic'
 
 export async function GET() {
+  const guard = await guardRole('write')
+  if (!guard.ok) return guard.response
   try {
     const groups = await prisma.group.findMany({
       orderBy: { createdAt: 'desc' },
@@ -42,6 +45,8 @@ export async function GET() {
 }
 
 export async function POST(request: NextRequest) {
+  const guard = await guardRole('write')
+  if (!guard.ok) return guard.response
   try {
     const body = await request.json()
     const name = (body.name || '').trim()
