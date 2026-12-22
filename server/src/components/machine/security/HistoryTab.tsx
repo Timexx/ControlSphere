@@ -7,7 +7,7 @@ import ErrorState from '@/components/ui/ErrorState'
 import RowList from '@/components/ui/RowList'
 import Skeleton from '@/components/ui/Skeleton'
 import { KNOWN_ACTIONS, readDetails } from './history-entry'
-import { useLoad } from './useLoad'
+import { useLoad } from '@/hooks/useLoad'
 
 interface AuditLog {
   id: string

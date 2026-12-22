@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslations } from 'next-intl'
 import { useRealtimeMessages } from '@/components/RealtimeProvider'
 import { useToast } from '@/components/ui/Toast'
-import { HttpError, request } from './api'
+import { HttpError, request } from '@/lib/request'
 
 const START_TIMEOUT_MS = 30_000
 /** Same as the server: a scan that reports nothing for so long has died. */

@@ -9,11 +9,11 @@ import RowList from '@/components/ui/RowList'
 import Segmented from '@/components/ui/Segmented'
 import TextField from '@/components/ui/TextField'
 import { useToast } from '@/components/ui/Toast'
-import { request } from './api'
-import { csvFileName, toCsv } from './csv'
-import ListFooter from './ListFooter'
+import { request } from '@/lib/request'
+import { csvFileName, downloadCsv } from '@/lib/csv'
+import ListFooter from '@/components/ui/ListFooter'
 import PackageRow, { type InstalledPackage } from './PackageRow'
-import { usePaged } from './usePaged'
+import { usePaged } from '@/hooks/usePaged'
 import type { UpdateTarget } from '../useMachineCommands'
 
 const PAGE_SIZE = 50
@@ -74,18 +74,10 @@ export default function PackagesTab({ machineId, hostname, version, canInstall, 
     setExporting(true)
     try {
       const data = await request<PackageResponse>(`/api/vms/${machineId}/packages?all=true`)
-      const csv = toCsv([
+      downloadCsv(csvFileName('packages', hostname, new Date()), [
         [t('csv.name'), t('csv.version'), t('csv.status'), t('csv.manager')],
         ...data.packages.map((p) => [p.name, p.version, p.status, p.manager ?? '']),
       ])
-      const href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }))
-      const anchor = document.createElement('a')
-      anchor.href = href
-      anchor.download = csvFileName(hostname, new Date())
-      document.body.appendChild(anchor)
-      anchor.click()
-      anchor.remove()
-      setTimeout(() => URL.revokeObjectURL(href), 1000)
       if (data.packages.length < data.pagination.total) {
         toast(t('csv.truncated', { count: data.packages.length }), { tone: 'warn' })
       }

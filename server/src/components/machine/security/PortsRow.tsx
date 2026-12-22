@@ -9,7 +9,7 @@ import Skeleton from '@/components/ui/Skeleton'
 import { lookupPort } from '@/lib/well-known-ports'
 import { cn } from '@/lib/utils'
 import { severityLevel, severityText } from './severity'
-import { useLoad } from './useLoad'
+import { useLoad } from '@/hooks/useLoad'
 
 interface Port {
   id: string

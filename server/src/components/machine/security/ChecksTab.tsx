@@ -16,7 +16,7 @@ import type { SecurityEventRow } from './event-text'
 import PortsRow from './PortsRow'
 import type { TabId } from './tab-state'
 import type { SecuritySummary } from './types'
-import { useLoad } from './useLoad'
+import { useLoad } from '@/hooks/useLoad'
 
 const STATES: Record<SecurityCheckStatus, { icon: LucideIcon; tone: string }> = {
   ok: { icon: Check, tone: 'text-ok' },

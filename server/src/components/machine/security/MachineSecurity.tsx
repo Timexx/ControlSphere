@@ -17,7 +17,7 @@ import PackagesTab from './PackagesTab'
 import { defaultTab, tabFromHash, type TabId } from './tab-state'
 import type { SecuritySummary } from './types'
 import type { UpdateTarget } from '../useMachineCommands'
-import { useLoad } from './useLoad'
+import { useLoad } from '@/hooks/useLoad'
 import { useScan } from './useScan'
 import VulnerabilitiesTab from './VulnerabilitiesTab'
 

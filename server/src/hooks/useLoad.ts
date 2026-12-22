@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useState } from 'react'
-import { request } from './api'
+import { request } from '@/lib/request'
 
 /** Loads again when `version` changes and keeps the old data until then. */
 export function useLoad<T>(url: string, version: number) {

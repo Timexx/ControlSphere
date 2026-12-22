@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { checkReasonKey } from '../check-reason'
-import { csvCell, csvFileName, toCsv } from '../csv'
+import { csvCell, csvFileName, toCsv } from '@/lib/csv'
 import { groupEvents, parseEventMessage, SSH_FIXES } from '../event-text'
 import { readDetails } from '../history-entry'
 import { sourceName } from '../source-name'
@@ -72,8 +72,8 @@ describe('csv', () => {
   })
   it('builds a safe file name', () => {
     const date = new Date('2026-03-04T10:00:00Z')
-    expect(csvFileName('../web 01/x', date)).toBe('packages-web-01-x-2026-03-04.csv')
-    expect(csvFileName('', date)).toBe('packages-machine-2026-03-04.csv')
+    expect(csvFileName('packages', '../web 01/x', date)).toBe('packages-web-01-x-2026-03-04.csv')
+    expect(csvFileName('packages', '', date)).toBe('packages-2026-03-04.csv')
   })
 })
 

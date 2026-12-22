@@ -8,6 +8,8 @@ const ui = {
   loading: 'Lädt',
   typeToConfirm: 'Tippe zur Bestätigung „{text}“',
   failed: 'Das hat nicht geklappt. Versuch es noch einmal.',
+  loadMore: 'Weitere laden',
+  loadFailed: 'Das konnte nicht geladen werden.',
 }
 
 export default ui

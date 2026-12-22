@@ -12,7 +12,7 @@ type ListFooterProps = {
 }
 
 export default function ListFooter({ list, empty }: ListFooterProps) {
-  const t = useTranslations('machineSecurity')
+  const t = useTranslations('ui')
   if (list.failed) return <ErrorState text={t('loadFailed')} onRetry={list.retry} />
   if (list.loading && empty) {
     return (

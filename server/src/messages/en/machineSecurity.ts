@@ -6,7 +6,6 @@ const machineSecurity = {
   offline: 'The machine is offline. You see the last state, nothing is being checked right now.',
   loading: 'Loading',
   loadFailed: 'This could not be loaded.',
-  loadMore: 'Load more',
   tabs: {
     vulnerabilities: 'Vulnerabilities',
     events: 'Events',
