@@ -1,7 +1,7 @@
 /**
  * NotificationService – listens to system events and dispatches emails.
  *
- * All steps are logged with [notifications] prefix — check server logs to trace flow.
+ * Errors and rare operational events are logged with [notifications] prefix.
  */
 
 import { realtimeEvents } from './realtime-events'
@@ -47,7 +47,6 @@ function isRateLimited(eventKey: string): boolean {
     return false
   }
   if (entry.count >= MAX_IMMEDIATE_PER_HOUR) {
-    console.log(`[notifications] rate-limited: ${eventKey} (${entry.count} in last hour)`)
     return true
   }
   entry.count++
@@ -69,7 +68,6 @@ function setDigestTimer(t: ReturnType<typeof setTimeout> | null): void { g.__not
 
 function queueForDigest(item: DigestItem): void {
   getDigestBuffer().push(item)
-  console.log(`[notifications] queued for digest: ${item.event} (buffer size: ${getDigestBuffer().length})`)
 }
 
 // ─── Config helpers ───────────────────────────────────────────────────────────
@@ -77,24 +75,7 @@ function queueForDigest(item: DigestItem): void {
 async function getConfig(): Promise<NotificationConfig | null> {
   try {
     const cfg = await prisma.notificationConfig.findUnique({ where: { id: 'global' } })
-    if (!cfg) {
-      console.log('[notifications] getConfig: no config row in DB')
-      return null
-    }
-    if (!cfg.enabled) {
-      console.log('[notifications] getConfig: notifications disabled (enabled=false)')
-      return null
-    }
-    if (!cfg.smtpHost) {
-      console.log('[notifications] getConfig: missing smtpHost')
-      return null
-    }
-    if (!cfg.smtpFromEmail) {
-      console.log('[notifications] getConfig: missing smtpFromEmail')
-      return null
-    }
-    if (!cfg.recipientEmails) {
-      console.log('[notifications] getConfig: no recipients configured')
+    if (!cfg || !cfg.enabled || !cfg.smtpHost || !cfg.smtpFromEmail || !cfg.recipientEmails) {
       return null
     }
     return cfg
@@ -155,12 +136,7 @@ async function dispatchImmediate(
   }
 
   const recipients = parseRecipients(cfg.recipientEmails)
-  if (recipients.length === 0) {
-    console.log('[notifications] dispatchImmediate: no recipients parsed from config')
-    return
-  }
-
-  console.log(`[notifications] sending immediate email for "${eventKey}" to: ${recipients.join(', ')}`)
+  if (recipients.length === 0) return
 
   const { subject, html, text } = renderImmediateEmail({
     event: eventKey,
@@ -178,7 +154,7 @@ async function dispatchImmediate(
     machineId: opts.machineId,
   })
 
-  console.log(`[notifications] email sent: "${subject}"`)
+  console.log(`[notifications] email sent (event: ${eventKey})`)
 }
 
 async function maybeNotify(
@@ -192,22 +168,16 @@ async function maybeNotify(
     extra?: Record<string, string>
   }
 ): Promise<void> {
-  console.log(`[notifications] maybeNotify called: eventKey=${eventKey}`)
   try {
     const cfg = await getConfig()
     if (!cfg) return
 
     const settings = parseEventSettings(cfg.eventSettings)
     const mode = getMode(settings, eventKey)
-    console.log(`[notifications] event="${eventKey}" mode="${mode}" (settings keys: ${Object.keys(settings).join(', ') || 'none'})`)
 
-    if (mode === 'off') {
-      console.log(`[notifications] event "${eventKey}" is set to off — skipping`)
-      return
-    }
+    if (mode === 'off') return
 
     const [serverUrl, lang] = await Promise.all([getServerUrl(), getAdminLanguage()])
-    console.log(`[notifications] admin language: ${lang}`)
 
     if (mode === 'immediate') {
       await dispatchImmediate(cfg, eventKey, { ...opts, serverUrl, lang })
@@ -257,7 +227,6 @@ async function onSecurityEvent(data: unknown): Promise<void> {
     machineId: string
     event: { type: string; severity: string; message: string }
   }
-  console.log(`[notifications] onSecurityEvent: type=${event.type} severity=${event.severity} machine=${machineId}`)
 
   let eventKey: NotificationEventKey = 'securityEvent'
   if (event.type === 'integrity') eventKey = 'integrityViolation'
@@ -292,7 +261,6 @@ async function onScanCompleted(data: unknown): Promise<void> {
   const high = summary.highCount ?? 0
   const updates = summary.updates ?? 0
   const securityUpdates = summary.securityUpdates ?? 0
-  console.log(`[notifications] onScanCompleted: machine=${machineId} critical=${critical} high=${high} updates=${updates} securityUpdates=${securityUpdates}`)
 
   const machineName = await getMachineName(machineId)
 
@@ -337,7 +305,6 @@ async function onScanCompleted(data: unknown): Promise<void> {
 
 async function onUpdateAvailable(data: unknown): Promise<void> {
   const { aheadBy } = data as { latestSha: string; aheadBy: number }
-  console.log(`[notifications] onUpdateAvailable: aheadBy=${aheadBy}`)
   await maybeNotify('serverUpdateAvailable', {
     title: 'Server Update Available',
     description: `A new version of ControlSphere is available (${aheadBy} commit${aheadBy !== 1 ? 's' : ''} ahead).`,
@@ -352,7 +319,6 @@ async function onAuditLog(data: unknown): Promise<void> {
     return
   }
   const log = d.log as { action: string; severity: string; details: string | null }
-  console.log(`[notifications] onAuditLog: action=${log.action}`)
 
   let parsed: Record<string, string> = {}
   try { parsed = JSON.parse(log.details || '{}') } catch {}
@@ -432,7 +398,6 @@ async function onAuditLog(data: unknown): Promise<void> {
 
 async function onAgentRegistered(data: unknown): Promise<void> {
   const { machineId, hostname } = data as { machineId: string; hostname: string }
-  console.log(`[notifications] onAgentRegistered: hostname=${hostname} id=${machineId}`)
   await maybeNotify('agentRegistered', {
     title: `New Agent Registered: ${hostname}`,
     description: `A new machine has connected and registered with ControlSphere for the first time.`,
@@ -443,7 +408,6 @@ async function onAgentRegistered(data: unknown): Promise<void> {
 
 async function onMachineOffline(data: unknown): Promise<void> {
   const { machineId, hostname } = data as { machineId: string; hostname: string }
-  console.log(`[notifications] onMachineOffline: hostname=${hostname} id=${machineId}`)
   await maybeNotify('agentOffline', {
     title: `Agent Went Offline: ${hostname}`,
     description: `The machine ${hostname} lost connection to ControlSphere.`,
@@ -454,7 +418,6 @@ async function onMachineOffline(data: unknown): Promise<void> {
 
 async function onSecurityEventsResolved(data: unknown): Promise<void> {
   const { machineId, resolvedCount } = data as { machineId: string; resolvedCount: number }
-  console.log(`[notifications] onSecurityEventsResolved: count=${resolvedCount} machine=${machineId}`)
   const machineName = await getMachineName(machineId)
   await maybeNotify('eventsResolved', {
     title: `${resolvedCount} Security Event${resolvedCount !== 1 ? 's' : ''} Resolved`,
@@ -520,7 +483,6 @@ function deduplicateDigestItems(items: DigestItem[]): DigestItem[] {
 
 async function sendDigest(): Promise<void> {
   const buffer = getDigestBuffer()
-  console.log(`[notifications] sendDigest: ${buffer.length} items buffered`)
   if (buffer.length === 0) {
     scheduleNextDigest()
     return
@@ -529,7 +491,6 @@ async function sendDigest(): Promise<void> {
   try {
     const cfg = await getConfig()
     if (!cfg || !cfg.digestEnabled) {
-      console.log('[notifications] sendDigest: skipped (disabled or no config)')
       scheduleNextDigest()
       return
     }
@@ -539,14 +500,12 @@ async function sendDigest(): Promise<void> {
 
     const [serverUrl, lang] = await Promise.all([getServerUrl(), getAdminLanguage()])
     const items = deduplicateDigestItems([...buffer])
-    console.log(`[notifications] digest dedup: ${buffer.length} → ${items.length} items`)
     const { subject, html, text } = renderDigestEmail({ items, date: new Date(), serverUrl, lang })
     const smtp = buildSmtpConfig(cfg)
 
-    console.log(`[notifications] sending digest: ${items.length} events to ${recipients.join(', ')}`)
     await sendEmail(smtp, { to: recipients, subject, html, text, eventKey: 'digest' })
     buffer.splice(0, items.length)
-    console.log(`[notifications] digest sent: "${subject}"`)
+    console.log(`[notifications] digest sent (${items.length} entries)`)
   } catch (err) {
     console.error('[notifications] Error sending digest (events preserved for retry):', err)
   } finally {
@@ -564,8 +523,6 @@ function scheduleNextDigest(): void {
     }
     const days = cfg.digestDays.split(',').map(Number).filter(n => !isNaN(n))
     const ms = msUntilNextDigest(cfg.digestHour, cfg.digestMinute ?? 0, days)
-    const nextAt = new Date(Date.now() + ms).toLocaleTimeString()
-    console.log(`[notifications] next digest scheduled at ${nextAt} (in ${Math.round(ms / 60000)}min)`)
     setDigestTimer(setTimeout(() => { sendDigest() }, ms))
   }).catch(err => console.error('[notifications] scheduleNextDigest error:', err))
 }
@@ -593,7 +550,6 @@ export const notificationService = {
       for (const [event, handler] of Object.entries(g.__notifHandlers)) {
         realtimeEvents.removeListener(event, handler)
       }
-      console.log('[notifications] removed stale listeners from previous module load')
     }
 
     // Register fresh handlers that reference this module's code

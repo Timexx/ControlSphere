@@ -29,7 +29,6 @@ export default function LanguageSwitcher() {
   const handleLanguageChange = async (newLanguage: string) => {
     if (newLanguage === locale || isLoading) return
 
-    console.log('🌐 Changing language from', locale, 'to', newLanguage)
     setIsLoading(true)
     try {
       const response = await fetch('/api/auth/change-language', {
@@ -40,13 +39,9 @@ export default function LanguageSwitcher() {
         body: JSON.stringify({ language: newLanguage }),
       })
 
-      console.log('API response status:', response.status)
-      
       if (response.ok) {
-        const data = await response.json()
-        console.log('API response:', data)
+        await response.json()
         // Instead of reload, do a full navigation to force fresh cookies
-        console.log('Navigating to force cookie refresh...')
         window.location.href = window.location.pathname
       } else {
         const errorData = await response.json()

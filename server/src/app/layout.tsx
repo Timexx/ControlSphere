@@ -52,25 +52,17 @@ async function resolveRequestLocale() {
   const localeCookie = cookieStore.get('NEXT_LOCALE')?.value
   const acceptLanguage = (await headers()).get('accept-language')
 
-  console.log('🔍 Resolving locale...')
-  console.log('  NEXT_LOCALE cookie:', localeCookie)
-  console.log('  Accept-Language:', acceptLanguage)
-
   let sessionLanguage: string | null = null
   if (sessionToken) {
     try {
       const payload = await decrypt(sessionToken)
       sessionLanguage = (payload as any)?.user?.language || null
-      console.log('  Session language:', sessionLanguage)
     } catch (error) {
       console.error('Failed to resolve session language', error)
     }
   }
 
-  const resolved = resolveLocale(sessionLanguage ?? localeCookie, acceptLanguage)
-  console.log('✓ Resolved locale:', resolved)
-  
-  return resolved
+  return resolveLocale(sessionLanguage ?? localeCookie, acceptLanguage)
 }
 
 export default async function RootLayout({
