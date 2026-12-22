@@ -3,10 +3,16 @@ import { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/prisma'
 import { guardMachineAccess } from '@/lib/route-guards'
 import { parseEnumList, parseLimit } from '@/lib/pagination'
+import { loadVulnerabilityCounts, noVulnerabilities } from '@/lib/vulnerability-counts'
 
-const SEVERITIES = ['critical', 'high', 'medium', 'low'] as const
+const SEVERITIES = ['critical', 'high', 'medium', 'low', 'unknown'] as const
+const FIX = ['available', 'none', 'all']
 const DESCRIPTION_MAX = 300
 
+/**
+ * `fix=available` (default) lists what an update can fix, `fix=none` the rest.
+ * `package` restricts the list to one installed package.
+ */
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
@@ -18,68 +24,59 @@ export async function GET(
   const search = request.nextUrl.searchParams
   const limit = parseLimit(search.get('limit'), 100, 200)
   const severity = parseEnumList(search.get('severity'), SEVERITIES)
+  const fix = search.get('fix') ?? 'available'
+  const cursor = search.get('cursor') ?? '0'
+  const packageId = search.get('package')
   if (limit === null) return NextResponse.json({ error: 'Invalid limit' }, { status: 400 })
   if (severity === null) return NextResponse.json({ error: 'Invalid severity' }, { status: 400 })
-  const cursor = search.get('cursor')
+  if (!FIX.includes(fix)) return NextResponse.json({ error: 'Invalid fix' }, { status: 400 })
+  if (!/^\d{1,7}$/.test(cursor)) return NextResponse.json({ error: 'Invalid cursor' }, { status: 400 })
 
-  const where: Prisma.VulnerabilityMatchWhereInput = { machineId: id }
-  if (severity.length) {
-    // "low" also covers every unrecognised severity, matching the counts below
-    where.cve = severity.includes('low')
-      ? { NOT: { severity: { in: SEVERITIES.filter((s) => !severity.includes(s)), mode: 'insensitive' } } }
-      : { severity: { in: severity, mode: 'insensitive' } }
+  const where: Prisma.VulnerabilityMatchWhereInput = {
+    machineId: id,
+    ...(packageId ? { packageId } : {}),
+    ...(fix === 'all' ? {} : { fixedVersion: fix === 'none' ? null : { not: null } }),
+    ...(severity.length ? { cve: { severity: { in: severity } } } : {}),
   }
 
   try {
-    const [rows, countRows] = await Promise.all([
+    const [rows, counts] = await Promise.all([
       prisma.vulnerabilityMatch.findMany({
         where,
-        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        orderBy: [{ cve: { score: { sort: 'desc', nulls: 'last' } } }, { cveId: 'desc' }, { id: 'asc' }],
+        skip: Number(cursor),
         take: limit + 1,
-        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
         select: {
           id: true,
           cveId: true,
+          fixedVersion: true,
           createdAt: true,
-          cve: { select: { severity: true, score: true, description: true } },
-          package: { select: { name: true, version: true } },
+          cve: { select: { severity: true, score: true, description: true, publishedAt: true } },
+          package: { select: { name: true, version: true, sourceName: true } },
         },
       }),
-      prisma.$queryRaw<Array<{ severity: string; count: number }>>`
-        SELECT lower(c.severity) AS severity, count(*)::int AS count
-        FROM "VulnerabilityMatch" m
-        JOIN "Cve" c ON c.id = m."cveId"
-        WHERE m."machineId" = ${id}
-        GROUP BY 1
-      `,
+      loadVulnerabilityCounts(prisma, id),
     ])
+    const { total, unfixed, ...bySeverity } = counts.get(id) ?? noVulnerabilities()
 
-    const counts = { critical: 0, high: 0, medium: 0, low: 0 }
-    let total = 0
-    for (const row of countRows) {
-      const bucket =
-        row.severity === 'critical' || row.severity === 'high' || row.severity === 'medium'
-          ? row.severity
-          : 'low'
-      counts[bucket] += row.count
-      total += row.count
-    }
-
-    const page = rows.slice(0, limit)
     return NextResponse.json({
-      vulnerabilities: page.map((row) => ({
+      vulnerabilities: rows.slice(0, limit).map((row) => ({
         id: row.id,
         cveId: row.cveId,
         severity: row.cve.severity.toLowerCase(),
         score: row.cve.score,
         description: row.cve.description?.slice(0, DESCRIPTION_MAX) ?? null,
+        publishedAt: row.cve.publishedAt,
         packageName: row.package.name,
         packageVersion: row.package.version,
+        sourceName: row.package.sourceName,
+        fixedVersion: row.fixedVersion,
         createdAt: row.createdAt,
       })),
-      nextCursor: rows.length > limit ? page[page.length - 1].id : null,
+      nextCursor: rows.length > limit ? String(Number(cursor) + limit) : null,
       total,
-      counts,
+      unfixed,
+      counts: bySeverity,
     })
   } catch (error) {
     console.error('Error fetching VM vulnerabilities:', error)

@@ -7,13 +7,13 @@ import { createWebSocketSessionAuth } from './infrastructure/auth/WebSocketSessi
 import { WebSocketUpgradeHandler } from './infrastructure/ws/WebSocketUpgradeHandler'
 import type { ServerConfig, WebSocketUpgradeConfig } from './types/config'
 import { ConnectionRegistry } from './connection/ConnectionRegistry'
-import { AgentGateway } from './connection/AgentGateway'
+import { AgentGateway, shareAgentGateway } from './connection/AgentGateway'
 import { AgentConnectionManager } from './connection/AgentConnectionManager'
 import { WebClientConnectionManager } from './connection/WebClientConnectionManager'
 import { SecureRemoteTerminalService } from './domain/services/SecureRemoteTerminalService'
 import { orchestrator } from './lib/orchestrator'
 import { SecretEncryptionService } from './infrastructure/crypto/SecretEncryptionService'
-import { startCveMirrorService } from './services/cve-mirror'
+import { setVulnerabilityService, VulnerabilityService } from './services/vulnerability-service'
 import { stateCache } from './lib/state-cache'
 import { updateChecker } from './lib/update-checker'
 import { realtimeEvents } from './lib/realtime-events'
@@ -58,8 +58,12 @@ async function bootstrap(): Promise<void> {
     return handler(req, res)
   }, logger)
   await httpServer.start()
-  // Delay CVE mirror start by 30s so user requests are served immediately on boot
-  setTimeout(() => startCveMirrorService(undefined, prisma), 30_000)
+  const vulnerabilities = new VulnerabilityService(prisma)
+  setVulnerabilityService(vulnerabilities)
+  // Delayed so that user requests are served immediately on boot
+  setTimeout(() => {
+    vulnerabilities.start().catch((error) => logger.error('VulnerabilityServiceFailed', { error: (error as Error).message }))
+  }, 30_000)
 
   // Start periodic update checker (checks GitHub every 6h, first check after 30s)
   updateChecker.startPeriodicCheck()
@@ -88,6 +92,7 @@ async function bootstrap(): Promise<void> {
   const webClientManager = new WebClientConnectionManager(prisma, registry, broadcast, secretProvider, logger, terminalService)
 
   const gateway = new AgentGateway(prisma, registry, terminalService, async () => secretEncryption, logger)
+  shareAgentGateway(gateway)
   orchestrator.configure({
     sendCommand: (machineId, commandId, command, timeoutSeconds) =>
       gateway.sendCommand({ machineId, commandId, command, timeoutSeconds, userId: 'system', kind: 'job' }),
@@ -153,6 +158,7 @@ async function bootstrap(): Promise<void> {
 
     // Stop background services
     updateChecker.stopPeriodicCheck()
+    vulnerabilities.stop()
     notificationService.shutdown()
 
     // Close all WebSocket connections gracefully

@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import { stateCache } from '@/lib/state-cache'
 import { getSession } from '@/lib/auth'
+import { loadEventStats, NO_EVENTS } from '@/lib/event-stats'
 import { getAccessibleMachineIds, filterMachinesByAccess } from '@/lib/authorization'
 
 export const dynamic = 'force-dynamic'
@@ -70,34 +71,16 @@ export async function GET() {
           }
         }
       }),
-      prisma.securityEvent.findMany({
-        where: { status: { in: ['open', 'ack'] } },
-        select: { machineId: true, severity: true }
-      })
+      loadEventStats(prisma)
     ])
 
     if (machines.length === 0) {
       return NextResponse.json({ machines: [] })
     }
 
-    const severityOrder = ['info', 'low', 'medium', 'high', 'critical']
-    const securitySummary = new Map<string, { count: number; highest: string }>()
-    for (const evt of securityEvents) {
-      const current = securitySummary.get(evt.machineId) || { count: 0, highest: 'info' }
-      current.count += 1
-      if (severityOrder.indexOf(evt.severity) > severityOrder.indexOf(current.highest)) {
-        current.highest = evt.severity
-      }
-      securitySummary.set(evt.machineId, current)
-    }
-
     const machinesWithSummary = machines.map((m) => {
-      const security = securitySummary.get(m.id) || { count: 0, highest: 'info' }
-      return {
-        ...m,
-        openSecurityEvents: security.count,
-        highestSeverity: security.count > 0 ? security.highest : null
-      }
+      const { open, highest } = securityEvents.get(m.id) ?? NO_EVENTS
+      return { ...m, openSecurityEvents: open, highestSeverity: highest }
     })
 
     // Filter by user access

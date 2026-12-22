@@ -40,6 +40,7 @@ const db = vi.hoisted(() => {
         return withExecutions(job)
       },
       findMany: async ({ where }: any) => jobs.filter((j) => matches(j, where)).map(withExecutions),
+      findUnique: async ({ where }: any) => jobs.find((j) => j.id === where.id) ?? null,
       update: async ({ where, data }: any) => update(jobs, where, data),
       updateMany: async ({ where, data }: any) => {
         const result = update(jobs, where, data)
@@ -48,6 +49,11 @@ const db = vi.hoisted(() => {
       },
     },
     jobExecution: {
+      groupBy: async ({ where }: any) => {
+        const counts = new Map<string, number>()
+        for (const e of executions) if (e.jobId === where.jobId) counts.set(e.status, (counts.get(e.status) ?? 0) + 1)
+        return [...counts].map(([status, n]) => ({ status, _count: { _all: n } }))
+      },
       updateMany: async ({ where, data }: any) => {
         if (data.completedAt) ops.push(`status:${data.status}`)
         return update(executions, where, data)
@@ -79,6 +85,7 @@ const db = vi.hoisted(() => {
 vi.mock('../prisma', () => ({ prisma: db.prisma }))
 
 import { JobOrchestrator, MAX_JOB_OUTPUT } from '../orchestrator'
+import { realtimeEvents } from '../realtime-events'
 
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
@@ -120,6 +127,28 @@ describe('JobOrchestrator', () => {
     await vi.waitFor(() => expect(dispatchers.sendCommand).toHaveBeenCalledTimes(sent))
     return { jobId: job.id as string, ids: machineIds.map((m) => `${job.id}-${m}`) }
   }
+
+  it('announces the end of a job once, without its command', async () => {
+    const finished = vi.fn()
+    realtimeEvents.on('job_finished', finished)
+    const { jobId, ids: [a, b] } = await start(['m1', 'm2'])
+    db.jobs[0].name = db.jobs[0].command.slice(0, 40)
+    await orchestrator.handleFinished(a, 0)
+    expect(finished).not.toHaveBeenCalled()
+    await orchestrator.handleFinished(b, 1)
+    await vi.waitFor(() => expect(finished).toHaveBeenCalledTimes(1))
+    expect(finished.mock.calls[0][0]).toMatchObject({ jobId, status: 'FAILED', total: 2, succeeded: 1, failed: 1 })
+    expect(finished.mock.calls[0][0].name).not.toContain('uptime')
+
+    const second = await orchestrator.createJob({ name: 'Nightly', command: 'uptime', machineIds: ['m3'] })
+    await vi.waitFor(() => expect(dispatchers.sendCommand).toHaveBeenCalledTimes(3))
+    await orchestrator.abortJob(second.id)
+    await orchestrator.handleFinished(`${second.id}-m3`, 130, 'cancelled')
+    await pause(20)
+    expect(finished).toHaveBeenCalledTimes(2)
+    expect(finished.mock.calls[1][0]).toMatchObject({ name: 'Nightly', status: 'ABORTED' })
+    realtimeEvents.removeListener('job_finished', finished)
+  })
 
   it('stores output arriving in parallel completely, in order, one write at a time', async () => {
     const { ids: [id] } = await start(['m1'])

@@ -23,15 +23,17 @@ export interface KnownEvent {
   id: string
   type: string
   status: string
+  severity: string
+  message: string
   updatedAt: Date
+  resolvedBy: string | null
 }
 
-/** Newest event per fingerprint, restricted to the given statuses if any. */
+/** Newest event per fingerprint. */
 export async function findEventsByFingerprint(
   prisma: PrismaClient,
   machineId: string,
   fingerprints: Iterable<string>,
-  statuses?: string[],
 ): Promise<Map<string, KnownEvent>> {
   const wanted = [...new Set(fingerprints)]
   const found = new Map<string, KnownEvent>()
@@ -40,9 +42,10 @@ export async function findEventsByFingerprint(
       where: {
         machineId,
         fingerprint: { in: wanted.slice(i, i + LOOKUP_CHUNK) },
-        ...(statuses ? { status: { in: statuses } } : {}),
       },
-      select: { id: true, type: true, status: true, updatedAt: true, fingerprint: true },
+      select: {
+        id: true, type: true, status: true, severity: true, message: true, updatedAt: true, resolvedBy: true, fingerprint: true,
+      },
       orderBy: { createdAt: 'desc' },
     })
     for (const { fingerprint, ...event } of rows) {

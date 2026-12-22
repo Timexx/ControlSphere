@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   packageGroupBy: vi.fn(),
   scanFindFirst: vi.fn(),
   queryRaw: vi.fn(),
+  machine: vi.fn(),
 }))
 
 vi.mock('@/lib/route-guards', () => ({ guardMachineAccess: mocks.guard }))
@@ -20,6 +21,7 @@ vi.mock('@/lib/prisma', () => ({
     vMPackage: { findMany: mocks.packageFindMany, groupBy: mocks.packageGroupBy },
     packageScan: { findFirst: mocks.scanFindFirst },
     $queryRaw: mocks.queryRaw,
+    machine: { findUnique: mocks.machine },
   },
 }))
 
@@ -125,29 +127,37 @@ describe('GET security/events', () => {
 })
 
 describe('GET security/summary', () => {
-  it('sums open events, picks the highest severity and buckets vulnerabilities', async () => {
+  it('sums open events, picks the highest severity and counts vulnerabilities', async () => {
     mocks.eventGroupBy.mockResolvedValue([
-      { severity: 'low', _count: { _all: 5 } },
-      { severity: 'high', _count: { _all: 2 } },
+      { machineId: 'm1', severity: 'medium', _count: { _all: 5 } },
+      { machineId: 'm1', severity: 'high', _count: { _all: 2 } },
     ])
     mocks.queryRaw.mockResolvedValue([
-      { severity: 'critical', count: 1 },
-      { severity: 'unknown', count: 3 },
-      { severity: 'low', count: 1 },
+      { machineId: 'm1', severity: 'critical', fixable: true, count: 1 },
+      { machineId: 'm1', severity: 'unknown', fixable: true, count: 3 },
+      { machineId: 'm1', severity: 'low', fixable: false, count: 1 },
     ])
+    mocks.machine.mockResolvedValue({
+      securityChecks: null,
+      vulnCheck: JSON.stringify({ status: 'ok', at: new Date().toISOString(), restartPending: true }),
+    })
     mocks.scanFindFirst.mockResolvedValue({ createdAt: new Date('2026-01-01T00:00:00Z'), summary: '{"updates":4}' })
     const body = await (await call(getSummary)).json()
     expect(body.openEvents).toBe(7)
     expect(body.highestSeverity).toBe('high')
-    expect(body.vulnerabilities).toEqual({ critical: 1, high: 0, medium: 0, low: 4, total: 5 })
+    expect(body.vulnerabilities).toEqual({ critical: 1, high: 0, medium: 0, low: 0, unknown: 3, total: 4, unfixed: 1 })
     expect(body.lastScan).toMatchObject({ updates: 4, securityUpdates: 0 })
-    expect(mocks.eventGroupBy.mock.calls[0][0].where.machineId).toBe('m1')
+    expect(body).toMatchObject({ securityStatus: 'critical', restartPending: true })
+    expect(mocks.eventGroupBy.mock.calls[0][0].where).toMatchObject({
+      machineId: { in: ['m1'] }, severity: { in: ['medium', 'high', 'critical'] },
+    })
   })
 
   it('has no highest severity without open events and survives a broken scan summary', async () => {
     mocks.scanFindFirst.mockResolvedValue({ createdAt: new Date(), summary: '{broken' })
     const body = await (await call(getSummary)).json()
     expect(body.highestSeverity).toBeNull()
+    expect(body.securityStatus).toBe('unknown') // no check has reported yet
     expect(body.lastScan).toMatchObject({ updates: 0, securityUpdates: 0 })
   })
 })
@@ -163,17 +173,27 @@ describe('GET vulnerabilities', () => {
 
   it('pages, truncates descriptions and counts all matches', async () => {
     mocks.matchFindMany.mockResolvedValue([match('1'), match('2')])
-    mocks.queryRaw.mockResolvedValue([{ severity: 'high', count: 2 }])
+    mocks.queryRaw.mockResolvedValue([{ machineId: 'm1', severity: 'high', fixable: true, count: 2 }])
     const body = await (await call(getVulnerabilities, '?limit=1')).json()
     expect(body.vulnerabilities).toHaveLength(1)
     expect(body.vulnerabilities[0]).toMatchObject({ severity: 'high', packageName: 'openssl' })
     expect(body.vulnerabilities[0].description).toHaveLength(300)
     expect(body.nextCursor).toBe('1')
     expect(body.total).toBe(2)
-    expect(body.counts).toEqual({ critical: 0, high: 2, medium: 0, low: 0 })
+    expect(body.counts).toEqual({ critical: 0, high: 2, medium: 0, low: 0, unknown: 0 })
     const args = mocks.matchFindMany.mock.calls[0][0]
-    expect(args.where.machineId).toBe('m1')
+    expect(args.where).toEqual({ machineId: 'm1', fixedVersion: { not: null } })
     expect(args.select.cve.select).not.toHaveProperty('affected')
+  })
+
+  it('lists the ones without a fix, or those of one package', async () => {
+    await call(getVulnerabilities, '?fix=none&package=p1&severity=unknown&cursor=50')
+    expect(mocks.matchFindMany.mock.calls[0][0]).toMatchObject({
+      where: { machineId: 'm1', fixedVersion: null, packageId: 'p1', cve: { severity: { in: ['unknown'] } } },
+      skip: 50,
+    })
+    expect((await call(getVulnerabilities, '?fix=maybe')).status).toBe(400)
+    expect((await call(getVulnerabilities, '?cursor=x')).status).toBe(400)
   })
 })
 

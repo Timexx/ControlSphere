@@ -121,6 +121,17 @@ describe('WebClientConnectionManager commands', () => {
     expect(ws.send).not.toHaveBeenCalled()
   })
 
+  it('sends trigger_scan signed and says why it could not be sent', async () => {
+    const ws = await connect()
+    send(ws, { type: 'trigger_scan', machineId: 'm1' })
+    const [message] = await toAgent(1)
+    expect(message.type).toBe('trigger_scan')
+    expectSigned(message)
+    agentWs.readyState = 3
+    send(ws, { type: 'trigger_scan', machineId: 'm1' })
+    expect(await reply(ws)).toMatchObject({ type: 'error', code: 'agent_offline', requestType: 'trigger_scan' })
+  })
+
   it('audits a command as COMMAND_EXEC, not as a shell', async () => {
     const ws = await connect()
     send(ws, exec())

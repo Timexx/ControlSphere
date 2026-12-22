@@ -121,11 +121,11 @@ describe('WebClientConnectionManager security', () => {
   })
 
   describe('(c) allowed actions', () => {
-    it('user with access can trigger_scan and it reaches the agent', async () => {
+    it('user with access can trigger_scan', async () => {
+      const trigger = vi.spyOn((manager as any).gateway, 'triggerScan').mockResolvedValue(null)
       const ws = await connect()
       send(ws, { type: 'trigger_scan', machineId: 'm1' })
-      await vi.waitFor(() => expect(agentWs.send).toHaveBeenCalledTimes(1))
-      expect(JSON.parse(agentWs.send.mock.calls[0][0]).type).toBe('trigger_scan')
+      await vi.waitFor(() => expect(trigger).toHaveBeenCalledWith('m1', 'u1'))
       expect(mocks.canAccessMachine).toHaveBeenCalledWith('u1', 'user', 'm1')
     })
 

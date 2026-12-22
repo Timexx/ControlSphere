@@ -10,6 +10,7 @@
  * The cache is warmed once at server startup via `warmCache(prisma)`.
  */
 import type { PrismaClient } from '@prisma/client'
+import { loadEventStats, NO_EVENTS } from './event-stats'
 
 // ── Types ──────────────────────────────────────────────────────────────
 export interface CachedMetric {
@@ -48,8 +49,6 @@ export interface CachedMachine {
   openSecurityEvents: number
   highestSeverity: string | null
 }
-
-const SEVERITY_ORDER: Record<string, number> = { info: 0, low: 1, medium: 2, high: 3, critical: 4 }
 
 // ── Singleton store ────────────────────────────────────────────────────
 const globalForCache = globalThis as unknown as { __stateCache?: StateCache }
@@ -112,11 +111,7 @@ class StateCache {
       prisma.port.findMany({
         select: { machineId: true, port: true, proto: true, service: true, state: true },
       }),
-      prisma.securityEvent.groupBy({
-        by: ['machineId', 'severity'],
-        where: { status: { in: ['open', 'ack'] } },
-        _count: { _all: true },
-      }),
+      loadEventStats(prisma),
     ])
 
     // Build lookup maps
@@ -142,26 +137,16 @@ class StateCache {
       portMap.set(p.machineId, list)
     }
 
-    const eventMap = new Map<string, { count: number; highest: string }>()
-    for (const row of openEvents) {
-      const cur = eventMap.get(row.machineId) ?? { count: 0, highest: 'info' }
-      cur.count += row._count._all
-      if ((SEVERITY_ORDER[row.severity] ?? 0) > (SEVERITY_ORDER[cur.highest] ?? 0)) {
-        cur.highest = row.severity
-      }
-      eventMap.set(row.machineId, cur)
-    }
-
     // Populate cache
     this.machines.clear()
     for (const m of allMachines) {
-      const sec = eventMap.get(m.id)
+      const sec = openEvents.get(m.id) ?? NO_EVENTS
       this.machines.set(m.id, {
         ...m,
         latestMetric: metricMap.get(m.id) ?? null,
         ports: portMap.get(m.id) ?? [],
-        openSecurityEvents: sec?.count ?? 0,
-        highestSeverity: sec ? sec.highest : null,
+        openSecurityEvents: sec.open,
+        highestSeverity: sec.highest,
       })
     }
 
@@ -265,20 +250,6 @@ export async function refreshSecurityCacheForMachine(
   prisma: PrismaClient,
   machineId: string,
 ): Promise<void> {
-  const groups = await prisma.securityEvent.groupBy({
-    by: ['severity'],
-    where: { machineId, status: { in: ['open', 'ack'] } },
-    _count: { _all: true },
-  })
-
-  let count = 0
-  let highest: string | null = null
-  for (const { severity, _count } of groups) {
-    count += _count._all
-    if (highest === null || (SEVERITY_ORDER[severity] ?? 0) > (SEVERITY_ORDER[highest] ?? 0)) {
-      highest = severity
-    }
-  }
-
-  stateCache.refreshSecurityEvents(machineId, count, highest)
+  const { open, highest } = (await loadEventStats(prisma, [machineId])).get(machineId) ?? NO_EVENTS
+  stateCache.refreshSecurityEvents(machineId, open, highest)
 }

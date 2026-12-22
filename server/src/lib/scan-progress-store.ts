@@ -6,7 +6,9 @@ type ScanProgress = {
   updatedAt: string
 }
 
-const TTL_MS = 2 * 60 * 60 * 1000 // 2 hours – keep state across page revisits during long scans
+// A scan that reports nothing for so long has died. The slowest step is a refresh
+// of the package lists, which is ended after 5 minutes.
+export const SCAN_PROGRESS_TTL_MS = 15 * 60 * 1000
 
 const globalStore = globalThis as typeof globalThis & { __scanProgress?: Map<string, ScanProgress> }
 
@@ -33,7 +35,7 @@ export function getScanProgress(machineId: string): ScanProgress | null {
 
   // Expire old progress entries
   const updated = new Date(value.updatedAt).getTime()
-  if (Date.now() - updated > TTL_MS) {
+  if (Date.now() - updated > SCAN_PROGRESS_TTL_MS) {
     store.delete(machineId)
     return null
   }

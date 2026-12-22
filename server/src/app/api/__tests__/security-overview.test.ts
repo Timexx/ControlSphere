@@ -7,18 +7,20 @@ const mocks = vi.hoisted(() => ({
   groupPackages: vi.fn(),
   findCves: vi.fn(),
   countCves: vi.fn(),
+  findMachines: vi.fn(),
   machines: [] as Array<Record<string, any>>,
 }))
 
 vi.mock('@/lib/auth', () => ({ getSession: mocks.getSession }))
 vi.mock('@/lib/authorization', () => ({ getAccessibleMachineIds: mocks.accessible }))
-vi.mock('@/lib/route-guards', () => ({ guardRole: async () => ({ ok: true }) }))
+vi.mock('@/lib/route-guards', () => ({ guardRole: async () => ({ ok: true, user: { id: 'u1', role: 'user' } }) }))
 vi.mock('@/lib/state-cache', () => ({
   stateCache: { ready: true, getMachines: () => mocks.machines },
 }))
 vi.mock('@/lib/prisma', () => ({
   prisma: {
     $queryRaw: mocks.queryRaw,
+    machine: { findMany: mocks.findMachines },
     vMPackage: { groupBy: mocks.groupPackages },
     cve: { findMany: mocks.findCves, count: mocks.countCves },
   },
@@ -36,6 +38,16 @@ const machine = (id: string) => ({
   highestSeverity: null,
 })
 
+const checked = (id: string, logins = 'ok') => {
+  const at = new Date().toISOString()
+  const ok = { status: 'ok', at }
+  return {
+    id,
+    securityChecks: JSON.stringify({ packages: ok, integrity: ok, config: ok, logins: { status: logins, at } }),
+    vulnCheck: JSON.stringify(ok),
+  }
+}
+
 beforeEach(async () => {
   vi.clearAllMocks()
   // A fresh route module means an empty cache
@@ -51,11 +63,13 @@ beforeEach(async () => {
           { machineId: 'm2', createdAt: new Date('2026-01-02'), summary: 'not json' },
         ]
       : [
-          { machineId: 'm1', severity: 'critical', count: 2 },
-          { machineId: 'm1', severity: 'unknown', count: 3 },
-          { machineId: 'm2', severity: 'high', count: 1 },
+          { machineId: 'm1', severity: 'critical', fixable: true, count: 2 },
+          { machineId: 'm1', severity: 'unknown', fixable: true, count: 3 },
+          { machineId: 'm1', severity: 'critical', fixable: false, count: 9 },
+          { machineId: 'm2', severity: 'high', fixable: true, count: 1 },
         ]
   )
+  mocks.findMachines.mockResolvedValue([checked('m1'), checked('m2')])
   mocks.groupPackages.mockResolvedValue([{ machineId: 'm2', _count: { _all: 4 } }])
 })
 
@@ -72,7 +86,7 @@ describe('GET /api/security/overview', () => {
   it('builds counts and summaries', async () => {
     const [m1, m2] = await items()
     expect(m1.summary).toEqual({ total: 1 })
-    expect(m1.vulnerabilities).toEqual({ critical: 2, high: 0, medium: 0, low: 3, total: 5 })
+    expect(m1.vulnerabilities).toEqual({ critical: 2, high: 0, medium: 0, low: 0, unknown: 3, total: 5, unfixed: 9 })
     expect(m2.summary).toBe('not json')
     expect(m2.securityUpdates).toBe(4)
   })
@@ -102,6 +116,12 @@ describe('GET /api/security/overview', () => {
     expect(m1.securityStatus).toBe('critical')
   })
 
+  it('is green only if nothing was found and every check works', async () => {
+    mocks.queryRaw.mockResolvedValue([])
+    mocks.findMachines.mockResolvedValue([checked('m1'), checked('m2', 'unavailable')])
+    expect((await items()).map((i) => i.securityStatus)).toEqual(['good', 'unknown'])
+  })
+
   it('answers but does not cache when one part fails', async () => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => {})
     mocks.groupPackages.mockRejectedValueOnce(new Error('db down'))
@@ -123,9 +143,14 @@ describe('GET /api/security/cve/list', () => {
     score: 7,
     publishedAt: new Date('2026-01-01'),
     description: 'x'.repeat(500),
+    matches: [
+      { machineId: 'm1', fixedVersion: null },
+      { machineId: 'm1', fixedVersion: '2' },
+      { machineId: 'm2', fixedVersion: null },
+    ],
   })
 
-  it.each(['?limit=0', '?limit=101', '?limit=abc', '?severity=urgent'])('rejects %s', async (query) => {
+  it.each(['?limit=0', '?limit=101', '?limit=abc', '?severity=urgent', '?cursor=CVE-1'])('rejects %s', async (query) => {
     expect((await list(query)).status).toBe(400)
     expect(mocks.findCves).not.toHaveBeenCalled()
   })
@@ -133,17 +158,27 @@ describe('GET /api/security/cve/list', () => {
   it('pages with a cursor, truncates and never selects affected', async () => {
     mocks.findCves.mockResolvedValue([cve('CVE-3'), cve('CVE-2'), cve('CVE-1')])
     mocks.countCves.mockResolvedValue(9)
-    const body = await (await list('?limit=2&cursor=CVE-4')).json()
+    const body = await (await list('?limit=2&cursor=4')).json()
     expect(body.items.map((i: { id: string }) => i.id)).toEqual(['CVE-3', 'CVE-2'])
     expect(body.items[0].description).toHaveLength(300)
-    expect(body.nextCursor).toBe('CVE-2')
+    expect(body.nextCursor).toBe('6')
+    expect(body.items[0]).toMatchObject({ machines: 2, fixable: true })
     expect(body.total).toBe(9)
     const args = mocks.findCves.mock.calls[0][0]
     expect(args.take).toBe(3)
-    expect(args.cursor).toEqual({ id: 'CVE-4' })
-    expect(args.skip).toBe(1)
+    expect(args.skip).toBe(4)
     expect(args.select).toBeDefined()
     expect(args.select.affected).toBeUndefined()
+  })
+
+  it('only lists what is on machines the user may see', async () => {
+    mocks.accessible.mockResolvedValue(['m2'])
+    mocks.findCves.mockResolvedValue([])
+    mocks.countCves.mockResolvedValue(0)
+    await list()
+    const mine = { machineId: { in: ['m2'] } }
+    expect(mocks.findCves.mock.calls[0][0].where.matches).toEqual({ some: mine })
+    expect(mocks.findCves.mock.calls[0][0].select.matches.where).toEqual(mine)
   })
 
   it('has no next cursor on the last page', async () => {

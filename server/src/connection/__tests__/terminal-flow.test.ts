@@ -106,7 +106,10 @@ describe('terminal flow', () => {
     expect(messages(browser)[0]).toEqual({
       type: 'terminal_session_created', sessionId, machineId: 'm1', requestId: 'req-1',
     })
-    expect(toAgent('spawn_shell')).toEqual([{ type: 'spawn_shell', data: { sessionId } }])
+    const [shell, ...more] = toAgent('spawn_shell')
+    expect(more).toEqual([])
+    expect(shell.data).toMatchObject({ sessionId, machineId: 'm1', payload: JSON.stringify({ sessionId }) })
+    expect(shell.data.hmac).toMatch(/^[0-9a-f]{64}$/)
   })
 
   it('lives beyond 30 minutes while there is input', async () => {

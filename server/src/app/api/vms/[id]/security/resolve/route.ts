@@ -32,7 +32,8 @@ export async function POST(
       },
       data: {
         status: 'resolved',
-        resolvedAt: new Date()
+        resolvedAt: new Date(),
+        resolvedBy: guard.user.id
       }
     })
 
@@ -92,7 +93,8 @@ export async function PATCH(
         },
         data: {
           status,
-          ...(status === 'resolved' ? { resolvedAt: new Date() } : {})
+          resolvedAt: status === 'resolved' ? new Date() : null,
+          resolvedBy: status === 'resolved' ? guard.user.id : null
         }
       })
     } else {
@@ -104,7 +106,8 @@ export async function PATCH(
         },
         data: {
           status,
-          ...(status === 'resolved' ? { resolvedAt: new Date() } : {})
+          resolvedAt: status === 'resolved' ? new Date() : null,
+          resolvedBy: status === 'resolved' ? guard.user.id : null
         }
       })
     }

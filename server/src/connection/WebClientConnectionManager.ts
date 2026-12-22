@@ -381,7 +381,8 @@ export class WebClientConnectionManager {
     this.terminalService.attachAgent(sessionId, { secret, send, isConnected: () => this.registry.isConnected(machineId) })
     this.registry.setTerminalSession(sessionId, machineId, clientWs)
 
-    if (clientWs.readyState !== WebSocket.OPEN || !send('spawn_shell', { sessionId })) {
+    const { data: signed } = this.terminalService.signMessage(token, 'spawn_shell', { sessionId }, secret)
+    if (clientWs.readyState !== WebSocket.OPEN || !send('spawn_shell', signed)) {
       this.registry.deleteTerminalSession(sessionId)
       await this.terminalService.endSession(sessionId, 'not_started')
       throw new RequestError('agent_offline')
@@ -582,10 +583,8 @@ export class WebClientConnectionManager {
    * Handle security scan trigger
    */
   private async handleTriggerScan(data: any): Promise<void> {
-    const { machineId } = data
-    if (!this.registry.isConnected(machineId)) throw new RequestError('agent_offline')
-    this.logger.info('ScanTriggered', { machineId })
-    this.registry.getMachine(machineId)!.send(JSON.stringify({ type: 'trigger_scan', data: {} }))
+    const error = await this.gateway.triggerScan(data.machineId, data.userId)
+    if (error) throw new RequestError(error)
   }
 
   /** Shells end with the browser connection they were opened from. */

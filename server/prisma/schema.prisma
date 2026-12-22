@@ -54,6 +54,8 @@ model Machine {
   secretKeyHash   String?  @unique // Hashed secret key for authentication
   secretVersion   Int      @default(1) // For secret rotation support
   secretRotatedAt DateTime? // Timestamp of last secret rotation
+  securityChecks  String?  @db.Text // JSON per check of the last scan: { status, detail, at }
+  vulnCheck       String?  @db.Text // JSON: result of the last comparison with OSV
   notes           String?  @db.Text
   createdBy       String?  // ID of user who registered/added this machine
   createdAt       DateTime @default(now())
@@ -253,6 +255,9 @@ model VMPackage {
   machineId  String
   name       String
   version    String
+  arch       String   @default("") // empty = reported by an older agent
+  sourceName String?  // source package, which is what security advisories name
+  sourceVersion String?
   manager    String?  // apt, yum, rpm, apk, etc.
   status     String   @default("installed") // installed, update_available, security_update
   cveIds     String?  @db.Text
@@ -264,6 +269,7 @@ model VMPackage {
   vulnerabilityMatches VulnerabilityMatch[]
 
   @@unique([machineId, name])
+  @@unique([machineId, name, arch])
   @@index([machineId, status])
   @@index([machineId, lastSeen])
 }
@@ -372,6 +378,7 @@ model VulnerabilityMatch {
   cveId       String
   packageId   String
   machineId   String
+  fixedVersion String? // null = there is no fixed version yet
   createdAt   DateTime @default(now())
   cve         Cve       @relation(fields: [cveId], references: [id])
   package     VMPackage @relation(fields: [packageId], references: [id], onDelete: Cascade)
@@ -380,6 +387,14 @@ model VulnerabilityMatch {
   @@unique([cveId, packageId])
   @@index([machineId])
   @@index([packageId])
+}
+
+// Condensed advisories from api.osv.dev, so that only new ones are fetched
+model OsvRecord {
+  id        String   @id
+  modified  String   // as reported by OSV
+  data      String   @db.Text // JSON, see services/osv-records.ts
+  fetchedAt DateTime @default(now())
 }
 
 model CveMirrorState {

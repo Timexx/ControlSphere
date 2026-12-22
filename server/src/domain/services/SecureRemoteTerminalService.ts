@@ -38,6 +38,8 @@ export type AgentMessageType =
   | 'execute_command'
   | 'cancel_command'
   | 'update_agent'
+  | 'spawn_shell'
+  | 'trigger_scan'
 
 export interface SecureMessage {
   type: string

@@ -65,10 +65,18 @@ export class AgentGateway {
     return error
   }
 
+  /** Asks the agent for a security scan. One that is running already goes on. */
+  async triggerScan(machineId: string, userId: string): Promise<DispatchError | null> {
+    const error = await this.send(machineId, userId, 'trigger_scan', {})
+    if (error) this.logger.warn('ScanNotTriggered', { machineId, reason: error })
+    else this.logger.info('ScanTriggered', { machineId })
+    return error
+  }
+
   private async send(
     machineId: string,
     userId: string,
-    type: 'execute_command' | 'cancel_command',
+    type: 'execute_command' | 'cancel_command' | 'trigger_scan',
     payload: Record<string, unknown>,
     beforeSend: () => DispatchError | null = () => null
   ): Promise<DispatchError | null> {
@@ -90,4 +98,16 @@ export class AgentGateway {
       return 'dispatch_failed'
     }
   }
+}
+
+const shared = globalThis as typeof globalThis & { __agentGateway?: AgentGateway }
+
+/** API routes live in another bundle of the same process. */
+export function shareAgentGateway(gateway: AgentGateway): void {
+  shared.__agentGateway = gateway
+}
+
+/** Undefined while the server is still starting. */
+export function sharedAgentGateway(): Pick<AgentGateway, 'triggerScan'> | undefined {
+  return shared.__agentGateway
 }

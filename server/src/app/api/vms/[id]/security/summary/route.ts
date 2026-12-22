@@ -1,8 +1,10 @@
 import { NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import { guardMachineAccess } from '@/lib/route-guards'
-
-const SEVERITY_ORDER = ['info', 'low', 'medium', 'high', 'critical']
+import { loadEventStats, NO_EVENTS } from '@/lib/event-stats'
+import { listChecks, securityStatus } from '@/lib/security-checks'
+import { parseVulnCheck } from '@/services/vulnerability-check'
+import { loadVulnerabilityCounts, noVulnerabilities } from '@/lib/vulnerability-counts'
 
 function parseSummary(raw: string | null): { updates: number; securityUpdates: number } {
   let parsed: { updates?: unknown; securityUpdates?: unknown } | null = null
@@ -24,47 +26,27 @@ export async function GET(
   if (!guard.ok) return guard.response
 
   try {
-    const [eventGroups, vulnRows, lastScan] = await Promise.all([
-      prisma.securityEvent.groupBy({
-        by: ['severity'],
-        where: { machineId: id, status: { in: ['open', 'ack'] } },
-        _count: { _all: true },
-      }),
-      prisma.$queryRaw<Array<{ severity: string; count: number }>>`
-        SELECT lower(c.severity) AS severity, count(DISTINCT m."cveId")::int AS count
-        FROM "VulnerabilityMatch" m
-        JOIN "Cve" c ON c.id = m."cveId"
-        WHERE m."machineId" = ${id}
-        GROUP BY 1
-      `,
+    const [eventStats, vulnerabilityCounts, lastScan, machine] = await Promise.all([
+      loadEventStats(prisma, [id]),
+      loadVulnerabilityCounts(prisma, id),
       prisma.packageScan.findFirst({
         where: { machineId: id },
         orderBy: { createdAt: 'desc' },
         select: { createdAt: true, summary: true },
       }),
+      prisma.machine.findUnique({ where: { id }, select: { securityChecks: true, vulnCheck: true } }),
     ])
 
-    let openEvents = 0
-    let highest = 0
-    for (const group of eventGroups) {
-      openEvents += group._count._all
-      highest = Math.max(highest, SEVERITY_ORDER.indexOf(group.severity))
-    }
-
-    const vulnerabilities = { critical: 0, high: 0, medium: 0, low: 0, total: 0 }
-    for (const row of vulnRows) {
-      const bucket =
-        row.severity === 'critical' || row.severity === 'high' || row.severity === 'medium'
-          ? row.severity
-          : 'low'
-      vulnerabilities[bucket] += row.count
-      vulnerabilities.total += row.count
-    }
-
+    const events = eventStats.get(id) ?? NO_EVENTS
+    const vulnerabilities = vulnerabilityCounts.get(id) ?? noVulnerabilities()
+    const checks = listChecks(machine ?? {})
     return NextResponse.json({
-      openEvents,
-      highestSeverity: openEvents > 0 ? SEVERITY_ORDER[highest] : null,
+      openEvents: events.open,
+      highestSeverity: events.highest,
       vulnerabilities,
+      checks,
+      restartPending: parseVulnCheck(machine?.vulnCheck)?.restartPending === true,
+      securityStatus: securityStatus(events, vulnerabilities, checks),
       lastScan: lastScan ? { createdAt: lastScan.createdAt, ...parseSummary(lastScan.summary) } : null,
     })
   } catch (error) {

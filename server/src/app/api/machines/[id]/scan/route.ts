@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import { guardMachineAccess } from '@/lib/route-guards'
+import { sharedAgentGateway } from '@/connection/AgentGateway'
 
 // This endpoint triggers a security scan on the specified machine
 // ISO 27001 A.12.6.1: Technical vulnerability management
@@ -28,11 +29,9 @@ export async function POST(
       )
     }
 
-    if (machine.status !== 'online') {
-      return NextResponse.json(
-        { error: 'Machine is offline', status: machine.status },
-        { status: 400 }
-      )
+    const error = (await sharedAgentGateway()?.triggerScan(machine.id, sessionUser.id)) ?? null
+    if (error || !sharedAgentGateway()) {
+      return NextResponse.json({ error: error ?? 'server_starting' }, { status: 503 })
     }
 
     // Audit log for scan trigger
@@ -59,17 +58,9 @@ export async function POST(
       })
     } catch (auditError) {
       console.error('Audit log failed for security scan trigger:', auditError)
-      // Continue even if audit fails - scan should still execute
     }
 
-    // Return success - frontend will trigger scan via authenticated WebSocket
-    return NextResponse.json({
-      success: true,
-      action: 'trigger_scan',
-      machineId: machine.id,
-      hostname: machine.hostname,
-      message: 'Scan request received. Trigger via WebSocket connection.'
-    })
+    return NextResponse.json({ success: true }, { status: 202 })
   } catch (error) {
     console.error('Error requesting scan:', error)
     return NextResponse.json(

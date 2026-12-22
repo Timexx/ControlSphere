@@ -75,8 +75,7 @@ export const INTEGRITY_IGNORE_PATTERNS = [
  */
 export function extractPathFromMessage(message: string | undefined): string | undefined {
   if (!message) return undefined
-  const match = message.match(/File (?:modified|changed|removed):\s*(\S+)/i)
-  return match?.[1]
+  return message.match(/^File (?:modified|changed|removed|added):\s*(.+)$/i)?.[1].trim()
 }
 
 /**

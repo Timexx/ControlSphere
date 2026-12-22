@@ -157,6 +157,9 @@ export class AgentConnectionManager {
         progress: data.progress
       })
     })
+    realtimeEvents.on('vulnerabilities_updated', (data: any) => {
+      this.broadcast({ type: 'vulnerabilities_updated', machineId: data.machineId })
+    })
     realtimeEvents.on('security_events_resolved', (data: any) => {
       this.broadcast({
         type: 'security_events_resolved',

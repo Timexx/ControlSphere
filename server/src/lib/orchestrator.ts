@@ -9,6 +9,7 @@
  */
 import type { Job, JobExecution, Prisma } from '@prisma/client'
 import { prisma } from './prisma'
+import { realtimeEvents } from './realtime-events'
 import { JobRun, normalizeStrategy, type ExecutionStatus, type JobStrategy } from './job-run'
 
 /** Output beyond this is not stored. */
@@ -236,7 +237,10 @@ export class JobOrchestrator {
       data: { status: 'ABORTED', completedAt: now },
     })
     if (count) this.broadcast({ type: 'job_updated', jobId, status: 'ABORTED', reason })
-    if (!active) return
+    if (!active) {
+      if (count) await this.announceEnd(jobId, 'ABORTED')
+      return
+    }
 
     await Promise.all(active.run.running().map(async (id) => {
       const execution = active.executions.get(id)!
@@ -247,6 +251,7 @@ export class JobOrchestrator {
       }
     }))
     this.advance(active)
+    if (count) await this.announceEnd(jobId, 'ABORTED')
   }
 
   /**
@@ -405,7 +410,30 @@ export class JobOrchestrator {
       where: { id: active.id, status: { in: ['PENDING', 'RUNNING'] } },
       data: { status, completedAt: new Date() },
     }).then((result) => { open = result.count }))
-    if (open) this.broadcast({ type: 'job_updated', jobId: active.id, status })
+    if (!open) return
+    this.broadcast({ type: 'job_updated', jobId: active.id, status })
+    await this.announceEnd(active.id, status)
+  }
+
+  /** For notifications. */
+  private async announceEnd(jobId: string, status: 'SUCCESS' | 'FAILED' | 'ABORTED'): Promise<void> {
+    await this.guard((async () => {
+      const [job, results] = await Promise.all([
+        prisma.job.findUnique({ where: { id: jobId }, select: { name: true, command: true, totalTargets: true } }),
+        prisma.jobExecution.groupBy({ by: ['status'], where: { jobId }, _count: { _all: true } }),
+      ])
+      if (!job) return
+      const countOf = (wanted: string) => results.find((row) => row.status === wanted)?._count._all ?? 0
+      realtimeEvents.emit('job_finished', {
+        jobId,
+        // Jobs without a name are called like their command, which may hold secrets
+        name: job.name === job.command.slice(0, 40) ? `#${jobId.slice(-6)}` : job.name,
+        status,
+        total: job.totalTargets,
+        succeeded: countOf('SUCCESS'),
+        failed: countOf('FAILED'),
+      })
+    })())
   }
 
   /** A failing database write must not stop the job. */

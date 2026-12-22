@@ -4,6 +4,8 @@ import { prisma } from '@/lib/prisma'
 import { getSession } from '@/lib/auth'
 import { getAccessibleMachineIds } from '@/lib/authorization'
 import { createTtlCache } from '@/lib/ttl-cache'
+import { loadEventStats } from '@/lib/event-stats'
+import { loadVulnerabilityCounts } from '@/lib/vulnerability-counts'
 
 export const dynamic = 'force-dynamic'
 
@@ -22,47 +24,29 @@ export async function GET() {
     // The key is the exact set of visible machines, so users never share foreign results
     const cacheKey = accessibleIds === 'all' ? 'all' : `ids:${[...accessibleIds].sort().join(',')}`
     const summary = await summaryCache.get(cacheKey, async () => {
-      const machineFilter = accessibleIds !== 'all' ? { machineId: { in: accessibleIds } } : {}
-
-      const criticalFilter = {
-        ...machineFilter,
-        cve: { severity: { equals: 'critical' } }
-      }
-      const highFilter = {
-        ...machineFilter,
-        cve: { severity: { equals: 'high' } }
-      }
-
-      // Count DISTINCT CVEs (not match rows) to avoid inflated numbers
-      // One CVE affecting multiple packages on one machine should count as 1
-      const [criticalCves, highCves, affectedMachineRows, criticalEvents] = await Promise.all([
-        prisma.vulnerabilityMatch.groupBy({
-          by: ['cveId'],
-          where: criticalFilter
-        }),
-        prisma.vulnerabilityMatch.groupBy({
-          by: ['cveId'],
-          where: highFilter
-        }),
-        prisma.vulnerabilityMatch.groupBy({
-          by: ['machineId'],
-          where: criticalFilter
-        }),
+      const machineIds = accessibleIds === 'all' ? undefined : accessibleIds
+      const [cves, events] = await Promise.all([
+        // Each CVE once, no matter how many machines and packages have it
+        prisma.$queryRaw<Array<{ severity: string; count: number }>>`
+          SELECT c.severity, count(DISTINCT c.id)::int AS count
+          FROM "VulnerabilityMatch" m
+          JOIN "Cve" c ON c.id = m."cveId"
+          WHERE m."fixedVersion" IS NOT NULL AND c.severity IN ('critical', 'high')
+            AND (${machineIds === undefined} OR m."machineId" = ANY(${machineIds ?? []}))
+          GROUP BY 1
+        `,
         // Open security events (drift, integrity, etc.) – shown separately from CVEs
-        prisma.securityEvent.count({
-          where: {
-            ...machineFilter,
-            status: { in: ['open', 'ack'] },
-            severity: { in: ['critical', 'high'] }
-          }
-        }).catch(() => 0)
+        loadEventStats(prisma, machineIds)
       ])
+      const countOf = (severity: string) => cves.find((row) => row.severity === severity)?.count ?? 0
+      const counts = await loadVulnerabilityCounts(prisma)
+      const visible = [...counts].filter(([id]) => machineIds === undefined || machineIds.includes(id))
 
       return {
-        critical: criticalCves.length,
-        high: highCves.length,
-        affectedMachines: affectedMachineRows.length,
-        criticalEvents
+        critical: countOf('critical'),
+        high: countOf('high'),
+        affectedMachines: visible.filter(([, c]) => c.critical > 0).length,
+        criticalEvents: [...events.values()].reduce((sum, stats) => sum + stats.serious, 0)
       }
     })
 
