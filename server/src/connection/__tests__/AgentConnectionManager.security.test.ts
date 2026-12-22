@@ -181,6 +181,8 @@ describe('AgentConnectionManager security', () => {
     expect(prisma.machine.update.mock.calls[0][0].where).toEqual({ id: 'm1' })
     expect(prisma.metric.create).toHaveBeenCalledTimes(1)
     expect(prisma.metric.create.mock.calls[0][0].data.machineId).toBe('m1')
+    const live = broadcast.mock.calls.map(([event]: any[]) => event).filter((event: any) => event.type === 'machine_metrics')
+    expect(live).toEqual([expect.objectContaining({ machineId: 'm1', metrics: expect.objectContaining({ cpuUsage: 5 }) })])
     expect(registry.getMachine('victim')).toBeNull()
     const ids = [...prisma.machine.update.mock.calls, ...prisma.metric.create.mock.calls]
       .map((c: any[]) => JSON.stringify(c[0]))

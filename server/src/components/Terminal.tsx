@@ -90,6 +90,27 @@ function sendClose(session: Session): void {
   send(session.socket, { type: 'terminal_close', machineId: session.machineId, sessionId: session.id })
 }
 
+/** The socket outlives this component; nobody else would close a shell that starts later. */
+function closeWhenCreated(socket: WebSocket, machineId: string, requestId: string): void {
+  const stop = () => {
+    window.clearTimeout(timer)
+    socket.removeEventListener('message', handle)
+  }
+  const handle = (event: MessageEvent) => {
+    let message: any
+    try {
+      message = JSON.parse(event.data)
+    } catch {
+      return
+    }
+    if (message?.requestId !== requestId) return
+    if (typeof message.sessionId === 'string') sendClose({ id: message.sessionId, socket, machineId })
+    stop()
+  }
+  const timer = window.setTimeout(stop, 60_000)
+  socket.addEventListener('message', handle)
+}
+
 export default function Terminal({ machineId, socket, onClose, onAuthRequired }: TerminalProps) {
   const t = useTranslations('remote.terminal')
   const tError = useTranslations('remote.error')
@@ -364,6 +385,7 @@ export default function Terminal({ machineId, socket, onClose, onAuthRequired }:
       socket.removeEventListener('open', handleOpen)
       socket.removeEventListener('close', handleClose)
       socket.removeEventListener('message', handleMessage)
+      if (requestRef.current) closeWhenCreated(socket, machineId, requestRef.current)
       if (sessionRef.current || requestRef.current) fail({ type: 'serverGone' })
     }
   }, [socket, machineId, fail, setStatus, syncSize])

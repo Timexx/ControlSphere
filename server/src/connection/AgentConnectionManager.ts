@@ -538,31 +538,7 @@ export class AgentConnectionManager {
       }
 
       if (data.metrics && typeof data.metrics === 'object' && now - state.metricsAt >= HEARTBEAT_METRICS_INTERVAL_MS) {
-        await this.prisma.metric.create({
-          data: {
-            machineId,
-            cpuUsage: data.metrics.cpuUsage || 0,
-            ramUsage: data.metrics.ramUsage || 0,
-            ramTotal: data.metrics.ramTotal || 0,
-            ramUsed: data.metrics.ramUsed || 0,
-            diskUsage: data.metrics.diskUsage || 0,
-            diskTotal: data.metrics.diskTotal || 0,
-            diskUsed: data.metrics.diskUsed || 0,
-            disks: data.metrics.disks || null, // Store per-disk array
-            uptime: data.metrics.uptime || 0
-          }
-        })
-        stateCache.updateMetric(machineId, {
-          cpuUsage: data.metrics.cpuUsage || 0,
-          ramUsage: data.metrics.ramUsage || 0,
-          ramTotal: data.metrics.ramTotal || 0,
-          ramUsed: data.metrics.ramUsed || 0,
-          diskUsage: data.metrics.diskUsage || 0,
-          diskTotal: data.metrics.diskTotal || 0,
-          diskUsed: data.metrics.diskUsed || 0,
-          disks: data.metrics.disks || null,
-          uptime: data.metrics.uptime || 0
-        })
+        await this.storeMetrics(machineId, data.metrics)
         state.metricsAt = now
       }
 
@@ -583,6 +559,24 @@ export class AgentConnectionManager {
     } catch (error) {
       this.logger.warn('HeartbeatProcessingFailed', { machineId, error: (error as Error).message })
     }
+  }
+
+  /** Saves one reading and passes it on to the browsers that may see the machine. */
+  private async storeMetrics(machineId: string, raw: any): Promise<void> {
+    const metrics = {
+      cpuUsage: raw.cpuUsage || 0,
+      ramUsage: raw.ramUsage || 0,
+      ramTotal: raw.ramTotal || 0,
+      ramUsed: raw.ramUsed || 0,
+      diskUsage: raw.diskUsage || 0,
+      diskTotal: raw.diskTotal || 0,
+      diskUsed: raw.diskUsed || 0,
+      disks: raw.disks || null,
+      uptime: raw.uptime || 0
+    }
+    await this.prisma.metric.create({ data: { machineId, ...metrics } })
+    stateCache.updateMetric(machineId, metrics)
+    this.broadcast({ type: 'machine_metrics', machineId, metrics, timestamp: new Date() })
   }
 
   /**
@@ -720,20 +714,7 @@ export class AgentConnectionManager {
         return
       }
 
-      await this.prisma.metric.create({
-        data: {
-          machineId,
-          cpuUsage: metrics.cpuUsage || 0,
-          ramUsage: metrics.ramUsage || 0,
-          ramTotal: metrics.ramTotal || 0,
-          ramUsed: metrics.ramUsed || 0,
-          diskUsage: metrics.diskUsage || 0,
-          diskTotal: metrics.diskTotal || 0,
-          diskUsed: metrics.diskUsed || 0,
-          disks: metrics.disks || null, // Store per-disk array
-          uptime: metrics.uptime || 0
-        }
-      })
+      await this.storeMetrics(machineId, metrics)
       state.metricsAt = now
       this.heartbeatState.set(machineId, state)
       this.logger.debug('MetricsProcessed', { machineId })

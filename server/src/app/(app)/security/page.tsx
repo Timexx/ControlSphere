@@ -6,9 +6,7 @@ import { useTranslations, useLocale } from 'next-intl'
 import { Shield, ShieldAlert, ShieldCheck, ShieldHalf, Server, Clock, Info } from 'lucide-react'
 import { type Locale } from 'date-fns'
 import { de, enUS } from 'date-fns/locale'
-import AppShell from '@/components/AppShell'
 import StatusBadge from '@/components/StatusBadge'
-import AddAgentModal from '@/components/AddAgentModal'
 import { countFailedChecks } from '@/components/SecurityChecks'
 import { getVulnerabilityLink, SeverityPill } from '@/components/VulnerablePackages'
 import type { SecurityCheck, SecurityStatus } from '@/lib/security-checks'
@@ -56,7 +54,6 @@ export default function SecurityOverviewPage() {
   const dateLocale = locale === 'de' ? de : enUS
   const [items, setItems] = useState<OverviewItem[]>([])
   const [loading, setLoading] = useState(true)
-  const [showAddModal, setShowAddModal] = useState(false)
   const [cveState, setCveState] = useState<CveState>({ status: 'idle', progress: null, lastSync: null, error: null, totalCves: null })
   const [syncing, setSyncing] = useState(false)
   const [syncMessage, setSyncMessage] = useState<string | null>(null)
@@ -241,9 +238,7 @@ export default function SecurityOverviewPage() {
   const totalHigh = items.reduce((sum, m) => sum + m.vulnerabilities.high, 0)
 
   return (
-    <AppShell
-      onAddAgent={() => setShowAddModal(true)}
-    >
+    <>
       <div className="space-y-6">
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
           <div>
@@ -409,10 +404,6 @@ export default function SecurityOverviewPage() {
           </div>
         )}
       </div>
-
-      {showAddModal && (
-        <AddAgentModal onClose={() => setShowAddModal(false)} />
-      )}
 
       {cveInfoDialogOpen && (
         <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
@@ -584,7 +575,7 @@ export default function SecurityOverviewPage() {
           </div>
         </div>
       )}
-    </AppShell>
+    </>
   )
 }
 

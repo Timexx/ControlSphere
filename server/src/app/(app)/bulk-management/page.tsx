@@ -3,8 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Layers, Loader2, Play, X, CheckSquare, StopCircle, Trash2, Activity, RefreshCw } from 'lucide-react'
 import { useTranslations, useLocale } from 'next-intl'
-import AddAgentModal from '@/components/AddAgentModal'
-import AppShell, { BackgroundLayers } from '@/components/AppShell'
+import { useRealtimeMessages } from '@/components/RealtimeProvider'
 import StatusBadge from '@/components/StatusBadge'
 import CriticalCommandDialog from '@/components/CriticalCommandDialog'
 import { isCriticalCommand } from '@/lib/critical-commands'
@@ -85,7 +84,6 @@ export default function BulkManagementPage() {
   const [authenticated, setAuthenticated] = useState(false)
   const [machines, setMachines] = useState<Machine[]>([])
   const [loading, setLoading] = useState(true)
-  const [showAddModal, setShowAddModal] = useState(false)
   const [bulkDialogOpen, setBulkDialogOpen] = useState(false)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [bulkSubmitting, setBulkSubmitting] = useState(false)
@@ -491,99 +489,68 @@ export default function BulkManagementPage() {
     Promise.all([fetchMachines(), fetchJobs()])
   }, [fetchMachines, fetchJobs])
 
-  useEffect(() => {
+  useRealtimeMessages((data) => {
     if (!authenticated) return
 
-    let ws: WebSocket | null = null
-    let mounted = true
-
-    const connectWebSocket = async () => {
-      try {
-        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-        const wsUrl = `${protocol}//${window.location.host}/ws/web`
-
-        ws = new WebSocket(wsUrl)
-
-        ws.onmessage = (event) => {
-          if (!mounted) return
-          try {
-            const data = JSON.parse(event.data)
-
-            if (data.type === 'new_machine') {
-              setMachines((prev) => {
-                if (prev.some((m) => m.id === data.machine.id)) {
-                  return prev
-                }
-                return [...prev, data.machine]
-              })
-            } else if (data.type === 'machine_status_changed') {
-              setMachines((prev) =>
-                prev.map((m) =>
-                  m.id === data.machineId ? { ...m, status: data.status } : m
-                )
-              )
-            } else if (data.type === 'job_updated') {
-              fetchJobs()
-              if (activeJobIdRef.current && data.jobId === activeJobIdRef.current) {
-                loadJobDetail(data.jobId, true)
-              }
-            } else if (data.type === 'job_execution_output') {
-              if (activeJobIdRef.current && data.jobId === activeJobIdRef.current) {
-                const chunk =
-                  typeof data.output === 'string'
-                    ? data.output
-                    : data.output !== null && data.output !== undefined
-                      ? JSON.stringify(data.output)
-                      : ''
-                const next = { ...liveLogsRef.current }
-                next[data.machineId] = (next[data.machineId] || '') + chunk
-                liveLogsRef.current = next
-                setLiveLogs(next)
-              }
-            } else if (data.type === 'job_execution_updated') {
-              if (activeJobIdRef.current && data.jobId === activeJobIdRef.current) {
-                setActiveJobExecutions((prev) =>
-                  prev.map((exec) =>
-                    exec.id === data.executionId
-                      ? { ...exec, status: data.status, exitCode: data.exitCode ?? exec.exitCode }
-                      : exec
-                  )
-                )
-                activeJobExecutionsRef.current = activeJobExecutionsRef.current.map((exec) =>
-                  exec.id === data.executionId
-                    ? { ...exec, status: data.status, exitCode: data.exitCode ?? exec.exitCode }
-                    : exec
-                )
-              }
-            }
-          } catch (error) {
-            console.error('WebSocket message error:', error)
-          }
+    if (data.type === 'new_machine') {
+      setMachines((prev) => {
+        if (prev.some((m) => m.id === data.machine.id)) {
+          return prev
         }
-
-        ws.onerror = (error) => {
-          console.error('WebSocket error:', error)
-        }
-      } catch (error) {
-        console.error('Failed to connect WebSocket:', error)
+        return [...prev, data.machine]
+      })
+    } else if (data.type === 'machine_status_changed') {
+      setMachines((prev) =>
+        prev.map((m) =>
+          m.id === data.machineId ? { ...m, status: data.status } : m
+        )
+      )
+    } else if (data.type === 'job_updated') {
+      fetchJobs()
+      if (activeJobIdRef.current && data.jobId === activeJobIdRef.current) {
+        loadJobDetail(data.jobId, true)
+      }
+    } else if (data.type === 'job_execution_output') {
+      if (activeJobIdRef.current && data.jobId === activeJobIdRef.current) {
+        const chunk =
+          typeof data.output === 'string'
+            ? data.output
+            : data.output !== null && data.output !== undefined
+              ? JSON.stringify(data.output)
+              : ''
+        const next = { ...liveLogsRef.current }
+        next[data.machineId] = (next[data.machineId] || '') + chunk
+        liveLogsRef.current = next
+        setLiveLogs(next)
+      }
+    } else if (data.type === 'job_execution_updated') {
+      if (activeJobIdRef.current && data.jobId === activeJobIdRef.current) {
+        setActiveJobExecutions((prev) =>
+          prev.map((exec) =>
+            exec.id === data.executionId
+              ? { ...exec, status: data.status, exitCode: data.exitCode ?? exec.exitCode }
+              : exec
+          )
+        )
+        activeJobExecutionsRef.current = activeJobExecutionsRef.current.map((exec) =>
+          exec.id === data.executionId
+            ? { ...exec, status: data.status, exitCode: data.exitCode ?? exec.exitCode }
+            : exec
+        )
       }
     }
-
-    connectWebSocket()
-
-    return () => {
-      mounted = false
-      ws?.close()
-    }
-  }, [authenticated, fetchJobs, loadJobDetail])
+  }, () => {
+    fetchMachines()
+    fetchJobs()
+    if (activeJobIdRef.current) loadJobDetail(activeJobIdRef.current, true)
+  })
 
   const requiresMachineSelection = !editingJob || editingJob.job.targetType === 'adhoc'
 
   // ALWAYS show auth dialog first when entering bulk page
   if (!authenticated) {
     return (
-      <div className="min-h-screen relative flex items-center justify-center bg-[#050505] text-[#E0E0E0] overflow-hidden">
-        <BackgroundLayers />
+      <div className="fixed inset-0 z-[60] overflow-y-auto bg-[#050505]">
         <BulkPageAuthDialog
           onConfirm={() => setAuthenticated(true)}
           onCancel={() => window.history.back()}
@@ -594,9 +561,8 @@ export default function BulkManagementPage() {
 
   if (loading) {
     return (
-      <div className="min-h-screen relative flex items-center justify-center bg-[#050505] text-[#E0E0E0] overflow-hidden">
-        <BackgroundLayers />
-        <div className="relative z-10 flex flex-col items-center space-y-4">
+      <div className="flex min-h-[50vh] items-center justify-center">
+        <div className="flex flex-col items-center space-y-4">
           <div className="h-14 w-14 rounded-xl border border-cyan-500/50 bg-cyan-500/10 flex items-center justify-center shadow-[0_0_30px_rgba(0,243,255,0.35)]">
             <div className="h-10 w-10 rounded-full border border-cyan-400/60 animate-spin border-t-transparent" />
           </div>
@@ -609,9 +575,7 @@ export default function BulkManagementPage() {
   }
 
   return (
-    <AppShell
-      onAddAgent={() => setShowAddModal(true)}
-    >
+    <>
       <div className="space-y-8">
         <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
           <div>
@@ -1226,10 +1190,6 @@ export default function BulkManagementPage() {
         )}
       </div>
 
-      {showAddModal && (
-        <AddAgentModal onClose={() => setShowAddModal(false)} />
-      )}
-
       {/* Critical Command Password Dialog */}
       {pendingCriticalJob && (
         <CriticalCommandDialog
@@ -1254,6 +1214,6 @@ export default function BulkManagementPage() {
           />
         </div>
       )}
-    </AppShell>
+    </>
   )
 }

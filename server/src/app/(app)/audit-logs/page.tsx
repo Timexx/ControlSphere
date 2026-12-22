@@ -1,8 +1,6 @@
 'use client'
 
 import { useEffect, useState, useMemo, useCallback } from 'react'
-import AppShell from '@/components/AppShell'
-import AddAgentModal from '@/components/AddAgentModal'
 import {
   FileText, 
   Filter, 
@@ -69,7 +67,6 @@ export default function AuditLogsPage() {
   const [logs, setLogs] = useState<AuditLog[]>([])
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
-  const [showAddAgent, setShowAddAgent] = useState(false)
   const [selectedLog, setSelectedLog] = useState<AuditLog | null>(null)
   const locale = useLocale()
   const dateLocale = locale === 'de' ? de : enUS
@@ -176,7 +173,7 @@ export default function AuditLogsPage() {
   }
 
   return (
-    <AppShell onAddAgent={() => setShowAddAgent(true)}>
+    <>
       <div className="p-6 space-y-6">
         {/* Header */}
         <div className="flex items-start justify-between">
@@ -566,7 +563,6 @@ export default function AuditLogsPage() {
         </div>
       )}
 
-      {showAddAgent && <AddAgentModal onClose={() => setShowAddAgent(false)} />}
-    </AppShell>
+    </>
   )
 }

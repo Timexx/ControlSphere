@@ -6,8 +6,7 @@ import { formatDistanceToNow } from 'date-fns'
 import { de, enUS } from 'date-fns/locale'
 import { Activity, Cpu, HardDrive, MemoryStick, Clock, ShieldAlert, PackageCheck } from 'lucide-react'
 import { cn, formatUptime } from '@/lib/utils'
-import AddAgentModal from '@/components/AddAgentModal'
-import AppShell, { BackgroundLayers } from '@/components/AppShell'
+import { useRealtime, useRealtimeMessages } from '@/components/RealtimeProvider'
 import StatusBadge from '@/components/StatusBadge'
 import { useLocale, useTranslations } from 'next-intl'
 
@@ -41,11 +40,10 @@ export default function DashboardPage() {
   const dateLocale = locale === 'de' ? de : enUS
   const [machines, setMachines] = useState<Machine[]>([])
   const [loading, setLoading] = useState(true)
-  const [showAddModal, setShowAddModal] = useState(false)
   const [latestAgentVersion, setLatestAgentVersion] = useState<string | null>(null)
   const [userRole, setUserRole] = useState<string | null>(null)
   const [bulkStarted, setBulkStarted] = useState<number | null>(null)
-  const wsRef = useRef<WebSocket | null>(null)
+  const { socket, connected } = useRealtime()
 
   useEffect(() => {
     fetch('/api/agent-manifest')
@@ -66,11 +64,10 @@ export default function DashboardPage() {
   const legacyAgents = machines.filter((m) => !m.agentVersion)
 
   const updateOutdatedAgents = () => {
-    const ws = wsRef.current
-    if (!ws || ws.readyState !== WebSocket.OPEN) return
+    if (!socket || !connected) return
     for (const m of outdatedAgents) {
       const commandId = `bulk-${Math.random().toString(36).slice(2, 12)}`
-      ws.send(JSON.stringify({ type: 'update_agent', machineId: m.id, commandId }))
+      socket.send(JSON.stringify({ type: 'update_agent', machineId: m.id, commandId }))
     }
     setBulkStarted(outdatedAgents.length)
   }
@@ -128,245 +125,206 @@ export default function DashboardPage() {
 
   useEffect(() => {
     fetchMachines()
-
-    let ws: WebSocket | null = null
-    let mounted = true
-
-    const connectWebSocket = async () => {
-      try {
-        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-        const wsUrl = `${protocol}//${window.location.host}/ws/web`
-        ws = new WebSocket(wsUrl)
-        wsRef.current = ws
-
-        ws.onmessage = (event) => {
-          if (!mounted) return
-          try {
-            const data = JSON.parse(event.data)
-            if (data.type === 'command_completed' && typeof data.commandId === 'string' && data.commandId.startsWith('bulk-')) {
-              fetchMachines()
-            }
-            if (data.type === 'new_machine') {
-              setMachines((prev) => {
-                if (prev.some((m) => m.id === data.machine.id)) {
-                  return prev
-                }
-                return [...prev, { ...data.machine, metrics: [] }]
-              })
-            } else if (data.type === 'machine_status_changed') {
-              setMachines((prev) =>
-                prev.map((m) =>
-                  m.id === data.machineId ? { ...m, status: data.status } : m
-                )
-              )
-            } else if (data.type === 'machine_heartbeat') {
-              setMachines((prev) =>
-                prev.map((m) =>
-                  m.id === data.machineId
-                    ? {
-                        ...m,
-                        status: 'online',
-                        lastSeen: data.timestamp || new Date().toISOString(),
-                      }
-                    : m
-                )
-              )
-            } else if (data.type === 'machine_metrics') {
-              setMachines((prev) =>
-                prev.map((m) =>
-                  m.id === data.machineId
-                    ? {
-                        ...m,
-                        metrics: [data.metrics, ...(m.metrics || [])],
-                        lastSeen: data.lastSeen || m.lastSeen,
-                      }
-                    : m
-                )
-              )
-            } else if (data.type === 'security_events_resolved') {
-              setMachines((prev) =>
-                prev.map((m) =>
-                  m.id === data.machineId
-                    ? {
-                        ...m,
-                        openSecurityEvents: 0,
-                        highestSeverity: null,
-                      }
-                    : m
-                )
-              )
-            } else if (data.type === 'security_event' && data.event?.status === 'open') {
-              setMachines((prev) =>
-                prev.map((m) => {
-                  if (m.id !== data.machineId) return m
-                  const severityOrder = ['info', 'low', 'medium', 'high', 'critical']
-                  const newSeverity = data.event.severity || 'info'
-                  const currentSeverity = m.highestSeverity || 'info'
-                  const highestSeverity = severityOrder.indexOf(newSeverity) > severityOrder.indexOf(currentSeverity)
-                    ? newSeverity
-                    : currentSeverity
-                  return {
-                    ...m,
-                    openSecurityEvents: (m.openSecurityEvents || 0) + 1,
-                    highestSeverity,
-                  }
-                })
-              )
-            }
-          } catch (error) {
-            console.error('WebSocket message error:', error)
-          }
-        }
-
-        ws.onerror = (error) => {
-          console.error('WebSocket error:', error)
-        }
-      } catch (error) {
-        console.error('Failed to connect WebSocket:', error)
-      }
-    }
-
-    connectWebSocket()
-
-    return () => {
-      mounted = false
-      ws?.close()
-    }
   }, [fetchMachines])
 
+  useRealtimeMessages((data) => {
+    if (data.type === 'command_completed' && typeof data.commandId === 'string' && data.commandId.startsWith('bulk-')) {
+      fetchMachines()
+    }
+    if (data.type === 'new_machine') {
+      setMachines((prev) => {
+        if (prev.some((m) => m.id === data.machine.id)) {
+          return prev
+        }
+        return [...prev, { ...data.machine, metrics: [] }]
+      })
+    } else if (data.type === 'machine_status_changed') {
+      setMachines((prev) =>
+        prev.map((m) =>
+          m.id === data.machineId ? { ...m, status: data.status } : m
+        )
+      )
+    } else if (data.type === 'machine_heartbeat') {
+      setMachines((prev) =>
+        prev.map((m) =>
+          m.id === data.machineId
+            ? {
+                ...m,
+                status: 'online',
+                lastSeen: data.timestamp || new Date().toISOString(),
+              }
+            : m
+        )
+      )
+    } else if (data.type === 'machine_metrics') {
+      setMachines((prev) =>
+        prev.map((m) =>
+          m.id === data.machineId
+            ? {
+                ...m,
+                metrics: [data.metrics],
+                lastSeen: data.timestamp || m.lastSeen,
+              }
+            : m
+        )
+      )
+    } else if (data.type === 'security_events_resolved') {
+      setMachines((prev) =>
+        prev.map((m) =>
+          m.id === data.machineId
+            ? {
+                ...m,
+                openSecurityEvents: 0,
+                highestSeverity: null,
+              }
+            : m
+        )
+      )
+    } else if (data.type === 'security_event' && data.event?.status === 'open') {
+      setMachines((prev) =>
+        prev.map((m) => {
+          if (m.id !== data.machineId) return m
+          const severityOrder = ['info', 'low', 'medium', 'high', 'critical']
+          const newSeverity = data.event.severity || 'info'
+          const currentSeverity = m.highestSeverity || 'info'
+          const highestSeverity = severityOrder.indexOf(newSeverity) > severityOrder.indexOf(currentSeverity)
+            ? newSeverity
+            : currentSeverity
+          return {
+            ...m,
+            openSecurityEvents: (m.openSecurityEvents || 0) + 1,
+            highestSeverity,
+          }
+        })
+      )
+    }
+  }, fetchMachines)
+
   return (
-    <AppShell
-      onAddAgent={() => setShowAddModal(true)}
-    >
-      <div className="space-y-8">
-        {loading && (
-          <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/5 px-4 py-3 text-xs uppercase tracking-[0.24em] text-cyan-200/70 font-mono">
-            {t('loading')}
-          </div>
-        )}
-        <div className="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4">
-          <div>
-            <p className="text-xs uppercase tracking-[0.24em] text-cyan-200/70 font-mono">
-              {t('hero.eyebrow')}
-            </p>
-            <h2 className="text-2xl font-semibold text-white">{t('hero.title')}</h2>
-            <p className="text-sm text-slate-300">
-              {t('hero.subtitle')}
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-3">
-            <StatusBadge
-              icon={<Activity className="h-4 w-4" />}
-              label={t('stats.online', { count: machines.filter((m) => m.status === 'online').length })}
-              tone="good"
-            />
-            <StatusBadge
-              icon={<Activity className="h-4 w-4" />}
-              label={t('stats.total', { count: machines.length })}
-              tone="info"
-            />
-            {(() => {
-              const totalCritical = machines.reduce((s, m) => s + (m.vulnerabilities?.critical || 0), 0)
-              const totalHigh = machines.reduce((s, m) => s + (m.vulnerabilities?.high || 0), 0)
-              const totalUpdates = machines.reduce((s, m) => s + (m.securityUpdates || 0), 0)
-              const machinesWithCriticalEvents = machines.filter(m => m.highestSeverity === 'critical').length
-              const machinesWithHighEvents = machines.filter(m => m.highestSeverity === 'high').length
-              const hasCritical = totalCritical > 0 || machinesWithCriticalEvents > 0
-              const hasHigh = totalHigh > 0 || machinesWithHighEvents > 0
-              return (
-                <>
-                  {hasCritical && (
-                    <Link href="/security">
-                      <StatusBadge
-                        icon={<ShieldAlert className="h-4 w-4" />}
-                        label={t('stats.critical', { count: totalCritical > 0 ? totalCritical : machinesWithCriticalEvents })}
-                        tone="critical"
-                      />
-                    </Link>
-                  )}
-                  {hasHigh && (
-                    <Link href="/security">
-                      <StatusBadge
-                        icon={<ShieldAlert className="h-4 w-4" />}
-                        label={t('stats.high', { count: totalHigh > 0 ? totalHigh : machinesWithHighEvents })}
-                        tone="warn"
-                      />
-                    </Link>
-                  )}
-                  {totalUpdates > 0 && (
-                    <Link href="/security">
-                      <StatusBadge
-                        icon={<PackageCheck className="h-4 w-4" />}
-                        label={t('stats.securityUpdates', { count: totalUpdates })}
-                        tone="warn"
-                      />
-                    </Link>
-                  )}
-                </>
-              )
-            })()}
-          </div>
+    <div className="space-y-8">
+      {loading && (
+        <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/5 px-4 py-3 text-xs uppercase tracking-[0.24em] text-cyan-200/70 font-mono">
+          {t('loading')}
         </div>
-
-        {userRole === 'admin' && latestAgentVersion && (outdatedAgents.length > 0 || legacyAgents.length > 0) && (
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 rounded-xl border border-purple-500/30 bg-purple-500/5 px-4 py-3">
-            <div className="text-sm text-slate-200">
-              {outdatedAgents.length > 0 && (
-                <p>{t('agentUpdate.outdated', { count: outdatedAgents.length, version: latestAgentVersion })}</p>
-              )}
-              {legacyAgents.length > 0 && (
-                <p className="text-slate-400">{t('agentUpdate.legacy', { count: legacyAgents.length })}</p>
-              )}
-            </div>
-            {outdatedAgents.length > 0 && (
-              <button
-                onClick={updateOutdatedAgents}
-                disabled={bulkStarted !== null}
-                className="shrink-0 rounded-lg border border-purple-400/40 bg-purple-500/10 px-4 py-2 text-sm font-medium text-purple-100 hover:bg-purple-500/20 disabled:opacity-50"
-              >
-                {bulkStarted !== null
-                  ? t('agentUpdate.started', { count: bulkStarted })
-                  : t('agentUpdate.button')}
-              </button>
-            )}
-          </div>
-        )}
-
-        {loading && machines.length === 0 ? (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
-            {Array.from({ length: 6 }).map((_, index) => (
-              <div
-                key={index}
-                className="h-[220px] rounded-xl border border-slate-800 bg-[#0d141b] animate-pulse"
-              />
-            ))}
-          </div>
-        ) : machines.length === 0 ? (
-          <div className="text-center py-14 rounded-2xl border border-dashed border-cyan-500/30 bg-[#0A0F14]/70 backdrop-blur-lg shadow-[0_0_45px_rgba(0,243,255,0.12)]">
-            <div className="mx-auto h-14 w-14 rounded-xl border border-cyan-400/40 bg-cyan-500/10 flex items-center justify-center mb-4">
-              <Activity className="h-7 w-7 text-cyan-300" />
-            </div>
-            <h3 className="text-lg font-semibold text-white">{t('empty.title')}</h3>
-            <p className="text-sm text-slate-400 mt-2">
-              {t('empty.subtitle')}
-            </p>
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
-            {machines.map((machine) => (
-              <MachineCard
-                key={machine.id}
-                machine={machine}
-              />
-            ))}
-          </div>
-        )}
+      )}
+      <div className="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4">
+        <div>
+          <p className="text-xs uppercase tracking-[0.24em] text-cyan-200/70 font-mono">
+            {t('hero.eyebrow')}
+          </p>
+          <h2 className="text-2xl font-semibold text-white">{t('hero.title')}</h2>
+          <p className="text-sm text-slate-300">
+            {t('hero.subtitle')}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
+          <StatusBadge
+            icon={<Activity className="h-4 w-4" />}
+            label={t('stats.online', { count: machines.filter((m) => m.status === 'online').length })}
+            tone="good"
+          />
+          <StatusBadge
+            icon={<Activity className="h-4 w-4" />}
+            label={t('stats.total', { count: machines.length })}
+            tone="info"
+          />
+          {(() => {
+            const totalCritical = machines.reduce((s, m) => s + (m.vulnerabilities?.critical || 0), 0)
+            const totalHigh = machines.reduce((s, m) => s + (m.vulnerabilities?.high || 0), 0)
+            const totalUpdates = machines.reduce((s, m) => s + (m.securityUpdates || 0), 0)
+            const machinesWithCriticalEvents = machines.filter(m => m.highestSeverity === 'critical').length
+            const machinesWithHighEvents = machines.filter(m => m.highestSeverity === 'high').length
+            const hasCritical = totalCritical > 0 || machinesWithCriticalEvents > 0
+            const hasHigh = totalHigh > 0 || machinesWithHighEvents > 0
+            return (
+              <>
+                {hasCritical && (
+                  <Link href="/security">
+                    <StatusBadge
+                      icon={<ShieldAlert className="h-4 w-4" />}
+                      label={t('stats.critical', { count: totalCritical > 0 ? totalCritical : machinesWithCriticalEvents })}
+                      tone="critical"
+                    />
+                  </Link>
+                )}
+                {hasHigh && (
+                  <Link href="/security">
+                    <StatusBadge
+                      icon={<ShieldAlert className="h-4 w-4" />}
+                      label={t('stats.high', { count: totalHigh > 0 ? totalHigh : machinesWithHighEvents })}
+                      tone="warn"
+                    />
+                  </Link>
+                )}
+                {totalUpdates > 0 && (
+                  <Link href="/security">
+                    <StatusBadge
+                      icon={<PackageCheck className="h-4 w-4" />}
+                      label={t('stats.securityUpdates', { count: totalUpdates })}
+                      tone="warn"
+                    />
+                  </Link>
+                )}
+              </>
+            )
+          })()}
+        </div>
       </div>
 
-      {showAddModal && (
-        <AddAgentModal onClose={() => setShowAddModal(false)} />
+      {userRole === 'admin' && latestAgentVersion && (outdatedAgents.length > 0 || legacyAgents.length > 0) && (
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 rounded-xl border border-purple-500/30 bg-purple-500/5 px-4 py-3">
+          <div className="text-sm text-slate-200">
+            {outdatedAgents.length > 0 && (
+              <p>{t('agentUpdate.outdated', { count: outdatedAgents.length, version: latestAgentVersion })}</p>
+            )}
+            {legacyAgents.length > 0 && (
+              <p className="text-slate-400">{t('agentUpdate.legacy', { count: legacyAgents.length })}</p>
+            )}
+          </div>
+          {outdatedAgents.length > 0 && (
+            <button
+              onClick={updateOutdatedAgents}
+              disabled={bulkStarted !== null || !connected}
+              className="shrink-0 rounded-lg border border-purple-400/40 bg-purple-500/10 px-4 py-2 text-sm font-medium text-purple-100 hover:bg-purple-500/20 disabled:opacity-50"
+            >
+              {bulkStarted !== null
+                ? t('agentUpdate.started', { count: bulkStarted })
+                : t('agentUpdate.button')}
+            </button>
+          )}
+        </div>
       )}
-    </AppShell>
+
+      {loading && machines.length === 0 ? (
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
+          {Array.from({ length: 6 }).map((_, index) => (
+            <div
+              key={index}
+              className="h-[220px] rounded-xl border border-slate-800 bg-[#0d141b] animate-pulse"
+            />
+          ))}
+        </div>
+      ) : machines.length === 0 ? (
+        <div className="text-center py-14 rounded-2xl border border-dashed border-cyan-500/30 bg-[#0A0F14]/70 backdrop-blur-lg shadow-[0_0_45px_rgba(0,243,255,0.12)]">
+          <div className="mx-auto h-14 w-14 rounded-xl border border-cyan-400/40 bg-cyan-500/10 flex items-center justify-center mb-4">
+            <Activity className="h-7 w-7 text-cyan-300" />
+          </div>
+          <h3 className="text-lg font-semibold text-white">{t('empty.title')}</h3>
+          <p className="text-sm text-slate-400 mt-2">
+            {t('empty.subtitle')}
+          </p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
+          {machines.map((machine) => (
+            <MachineCard
+              key={machine.id}
+              machine={machine}
+            />
+          ))}
+        </div>
+      )}
+    </div>
   )
 }
 

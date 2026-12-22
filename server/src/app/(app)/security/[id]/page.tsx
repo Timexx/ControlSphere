@@ -22,9 +22,8 @@ import {
   CheckCircle2,
   Filter
 } from 'lucide-react'
-import AppShell from '@/components/AppShell'
+import { useRealtimeMessages } from '@/components/RealtimeProvider'
 import StatusBadge from '@/components/StatusBadge'
-import AddAgentModal from '@/components/AddAgentModal'
 import SecurityChecks, { countFailedChecks, vulnerabilityReasonKey, type SecuritySummary } from '@/components/SecurityChecks'
 import VulnerablePackages, { SeverityPill } from '@/components/VulnerablePackages'
 import { formatDistanceToNow } from 'date-fns'
@@ -206,7 +205,6 @@ export default function VMSecurityDetailPage() {
   const [scanFallbackStart, setScanFallbackStart] = useState<string | null>(null)
   const [resolving, setResolving] = useState(false)
   const [severityFilter, setSeverityFilter] = useState<'all' | 'important' | 'high-only'>('important')
-  const [showAddModal, setShowAddModal] = useState(false)
   const [, forceUpdate] = useState(0) // For timestamp refresh
   const [toasts, setToasts] = useState<Array<{ id: number; message: string; tone: 'success' | 'error' | 'info' }>>([])
   const [etaCountdown, setEtaCountdown] = useState<number | null>(null)
@@ -447,113 +445,83 @@ export default function VMSecurityDetailPage() {
     }
   }, [machineId])
 
-  // WebSocket connection for real-time events
-  useEffect(() => {
-    if (!machineId) return
+  useRealtimeMessages((data) => {
+    if (data.machineId !== machineId) return
 
-    let ws: WebSocket | null = null
-    
-    const connectWebSocket = async () => {
-      try {
-        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-        const wsUrl = `${protocol}//${window.location.host}/ws/web`
-        ws = new WebSocket(wsUrl)
-
-        ws.onmessage = (event) => {
-          try {
-            const data = JSON.parse(event.data)
-            
-            if (data.type === 'security_event' && data.machineId === machineId) {
-              const live: SecurityEvent = data.event
-              const key = groupKey(live.type, live.severity, live.message.split(':')[0].trim())
-              setGroupEntries(prev => {
-                const entry = prev[key]
-                if (!entry) return prev
-                const known = entry.events.some(e => e.id === live.id)
-                const events = known
-                  ? entry.events.map(e => (e.id === live.id ? live : e))
-                  : [live, ...entry.events]
-                return { ...prev, [key]: { ...entry, events } }
-              })
-              scheduleLiveReload()
-            }
-            
-            // Handle new audit logs - check for duplicates by ID
-            if (data.type === 'audit_log' && data.machineId === machineId) {
-              setAuditLogs(prev => {
-                const existingIndex = prev.findIndex(l => l.id === data.log.id)
-                if (existingIndex >= 0) {
-                  // Update existing log instead of adding duplicate
-                  const updated = [...prev]
-                  updated[existingIndex] = data.log
-                  return updated
-                }
-                return [data.log, ...prev].slice(0, 50)
-              })
-            }
-
-            // Handle scan completed - update lastScan timestamp and reload events
-            if (data.type === 'scan_completed' && data.machineId === machineId) {
-              setMeta(prev => ({
-                ...prev,
-                lastScan: data.timestamp || new Date().toISOString()
-              }))
-              setScanProgress(null)
-              setScanFallbackStart(null)
-              pushToast(t('toasts.scanCompleted'), 'success')
-              refreshAllData()
-              setVulnerabilityVersion(v => v + 1)
-              setScanTriggering(false) // Stop animation when scan is complete
-            }
-
-            if (data.type === 'vulnerabilities_updated' && data.machineId === machineId) {
-              loadSummary()
-              setVulnerabilityVersion(v => v + 1)
-            }
-
-            if (data.type === 'scan_progress' && data.machineId === machineId && data.progress) {
-              if (data.progress.phase === 'failed') {
-                setScanProgress(null)
-                setScanFallbackStart(null)
-                setScanTriggering(false)
-                pushToast(t('toasts.scanRunFailed'), 'error')
-                loadSummary()
-                return
-              }
-              setScanProgress({
-                progress: data.progress.progress ?? 0,
-                phase: data.progress.phase ?? 'running',
-                etaSeconds: data.progress.etaSeconds ?? null,
-                startedAt: data.progress.startedAt ?? null
-              })
-              setScanFallbackStart(null)
-            }
-
-            if (data.type === 'security_events_resolved' && data.machineId === machineId) {
-              pushToast(t('toasts.eventsResolved'), 'info')
-              refreshAllData()
-            }
-          } catch (e) {
-            // Ignore parse errors for non-JSON messages
-          }
-        }
-
-        ws.onerror = (error) => {
-          console.error('WebSocket error:', error)
-        }
-      } catch (error) {
-        console.error('Failed to connect WebSocket:', error)
-      }
+    if (data.type === 'security_event') {
+      const live: SecurityEvent = data.event
+      const key = groupKey(live.type, live.severity, live.message.split(':')[0].trim())
+      setGroupEntries(prev => {
+        const entry = prev[key]
+        if (!entry) return prev
+        const known = entry.events.some(e => e.id === live.id)
+        const events = known
+          ? entry.events.map(e => (e.id === live.id ? live : e))
+          : [live, ...entry.events]
+        return { ...prev, [key]: { ...entry, events } }
+      })
+      scheduleLiveReload()
     }
 
-    connectWebSocket()
-
-    return () => {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.close()
-      }
+    // Handle new audit logs - check for duplicates by ID
+    if (data.type === 'audit_log') {
+      setAuditLogs(prev => {
+        const existingIndex = prev.findIndex(l => l.id === data.log.id)
+        if (existingIndex >= 0) {
+          // Update existing log instead of adding duplicate
+          const updated = [...prev]
+          updated[existingIndex] = data.log
+          return updated
+        }
+        return [data.log, ...prev].slice(0, 50)
+      })
     }
-  }, [machineId, refreshAllData, loadSummary, scheduleLiveReload, pushToast, t])
+
+    // Handle scan completed - update lastScan timestamp and reload events
+    if (data.type === 'scan_completed') {
+      setMeta(prev => ({
+        ...prev,
+        lastScan: data.timestamp || new Date().toISOString()
+      }))
+      setScanProgress(null)
+      setScanFallbackStart(null)
+      pushToast(t('toasts.scanCompleted'), 'success')
+      refreshAllData()
+      setVulnerabilityVersion(v => v + 1)
+      setScanTriggering(false) // Stop animation when scan is complete
+    }
+
+    if (data.type === 'vulnerabilities_updated') {
+      loadSummary()
+      setVulnerabilityVersion(v => v + 1)
+    }
+
+    if (data.type === 'scan_progress' && data.progress) {
+      if (data.progress.phase === 'failed') {
+        setScanProgress(null)
+        setScanFallbackStart(null)
+        setScanTriggering(false)
+        pushToast(t('toasts.scanRunFailed'), 'error')
+        loadSummary()
+        return
+      }
+      setScanProgress({
+        progress: data.progress.progress ?? 0,
+        phase: data.progress.phase ?? 'running',
+        etaSeconds: data.progress.etaSeconds ?? null,
+        startedAt: data.progress.startedAt ?? null
+      })
+      setScanFallbackStart(null)
+    }
+
+    if (data.type === 'security_events_resolved') {
+      pushToast(t('toasts.eventsResolved'), 'info')
+      refreshAllData()
+    }
+  }, () => {
+    refreshAllData()
+    setVulnerabilityVersion((v) => v + 1)
+  })
 
   useEffect(() => {
     if (!machineId) return
@@ -705,9 +673,7 @@ export default function VMSecurityDetailPage() {
   }, [scanProgress, scanTriggering, scanFallbackStart])
 
   return (
-    <AppShell
-      onAddAgent={() => setShowAddModal(true)}
-    >
+    <>
       {toasts.length > 0 && (
         <div className="fixed top-20 right-6 z-50 space-y-2 pointer-events-none">
           {toasts.map((toast) => {
@@ -1469,12 +1435,7 @@ export default function VMSecurityDetailPage() {
           </div>
         </div>
       )}
-
-      {/* Add Agent Modal */}
-      {showAddModal && (
-        <AddAgentModal onClose={() => setShowAddModal(false)} />
-      )}
-    </AppShell>
+    </>
   )
 }
 

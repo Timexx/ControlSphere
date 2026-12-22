@@ -6,32 +6,31 @@ import { Server, Layers, Plus, LogOut, ShieldCheck, ShieldAlert, Menu, X, Termin
 import { type ReactNode, useState, useEffect, useRef, useCallback } from 'react'
 import { cn } from '@/lib/utils'
 import { useTranslations } from 'next-intl'
+import AddAgentModal from './AddAgentModal'
 import LanguageSwitcher from './LanguageSwitcher'
+import { useRealtime, useRealtimeMessages } from './RealtimeProvider'
 
-interface AppShellProps {
-  children: ReactNode
-  onAddAgent?: () => void
-  onLogout?: () => void
-  loggingOut?: boolean
-  hideNav?: boolean
-}
+/** Live messages after which the number of findings may have changed. */
+const FINDING_MESSAGES = new Set(['vulnerabilities_updated', 'scan_completed', 'security_events_resolved'])
+/** The server caches the numbers for 15 s. */
+const FINDING_DELAY_MS = 16_000
+const CONNECTION_NOTICE_MS = 3000
 
-export default function AppShell({
-  children,
-  onAddAgent,
-  onLogout,
-  loggingOut = false,
-  hideNav = false,
-}: AppShellProps) {
+export default function AppShell({ children }: { children: ReactNode }) {
   const t = useTranslations('appShell')
   const pathname = usePathname()
+  const hideNav = pathname.startsWith('/machine/')
+  const inSettings = pathname.startsWith('/settings')
+  const { connected } = useRealtime()
+  const [connectionLost, setConnectionLost] = useState(false)
+  const [showAddAgent, setShowAddAgent] = useState(false)
   const [isNavOpen, setIsNavOpen] = useState(false)
   const [vulnSummary, setVulnSummary] = useState<{ critical: number; high: number; affectedMachines: number; criticalEvents: number } | null>(null)
   const [remainingTime, setRemainingTime] = useState<number | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [showExpiryDialog, setShowExpiryDialog] = useState(false)
   const [showRefreshTooltip, setShowRefreshTooltip] = useState(false)
-  const [internalLoggingOut, setInternalLoggingOut] = useState(false)
+  const [loggingOut, setLoggingOut] = useState(false)
   const [userRole, setUserRole] = useState<string | null>(null)
   const [updateAvailable, setUpdateAvailable] = useState(false)
   const remainingRef = useRef<number | null>(null)
@@ -92,21 +91,18 @@ export default function AppShell({
     }
   }, [])
 
-  const handleInternalLogout = async () => {
-    if (internalLoggingOut) return
-    
-    setInternalLoggingOut(true)
+  const handleLogout = async () => {
+    if (loggingOut) return
+
+    setLoggingOut(true)
     try {
       await fetch('/api/auth/logout', { method: 'POST' })
       window.location.href = '/login'
     } catch (error) {
       console.error('Logout failed:', error)
-      setInternalLoggingOut(false)
+      setLoggingOut(false)
     }
   }
-
-  const effectiveOnLogout = onLogout || handleInternalLogout
-  const effectiveLoggingOut = loggingOut || internalLoggingOut
 
   useEffect(() => {
     updateRemainingTime()
@@ -150,14 +146,37 @@ export default function AppShell({
     }
   }, [fetchVulnSummary])
 
-  // Check for server updates (admin only)
+  const findingTimer = useRef<ReturnType<typeof setTimeout>>()
+  useEffect(() => () => clearTimeout(findingTimer.current), [])
+
+  useRealtimeMessages((message) => {
+    if (message.type === 'update_available') setUpdateAvailable(true)
+    if (!FINDING_MESSAGES.has(message.type)) return
+    clearTimeout(findingTimer.current)
+    findingTimer.current = setTimeout(fetchVulnSummary, FINDING_DELAY_MS)
+  }, () => {
+    fetchVulnSummary()
+    updateRemainingTime()
+  })
+
+  // A page load or a short interruption is not worth a notice
+  useEffect(() => {
+    if (connected) {
+      setConnectionLost(false)
+      return
+    }
+    const timer = setTimeout(() => setConnectionLost(true), CONNECTION_NOTICE_MS)
+    return () => clearTimeout(timer)
+  }, [connected])
+
+  // Check for server updates (admin only), again after a visit to the settings
   useEffect(() => {
     if (userRole !== 'admin') return
     fetch('/api/admin/server-update/check')
       .then(r => r.ok ? r.json() : null)
       .then(d => { if (d) setUpdateAvailable(d.available && !d.dismissed) })
       .catch(() => {})
-  }, [userRole])
+  }, [userRole, inSettings])
 
   const handleRefreshSession = async () => {
     if (refreshing) return
@@ -228,9 +247,25 @@ export default function AppShell({
             </div>
           </div>
           <div className="flex items-center gap-3">
+            <span
+              role="status"
+              title={connectionLost ? t('connection.lostHint') : t('connection.live')}
+              className={cn(
+                "inline-flex items-center gap-2 text-xs",
+                connectionLost ? "text-amber-300" : "text-slate-400"
+              )}
+            >
+              <span className={cn(
+                "h-2 w-2 rounded-full",
+                connectionLost ? "bg-amber-400 animate-pulse" : "bg-emerald-400"
+              )} />
+              <span className={connectionLost ? undefined : "sr-only"}>
+                {connectionLost ? t('connection.lost') : t('connection.live')}
+              </span>
+            </span>
             {!isViewer && (
               <button
-                onClick={onAddAgent}
+                onClick={() => setShowAddAgent(true)}
                 className="inline-flex items-center justify-center gap-2 px-4 py-2 min-w-24 h-10 rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white transition-all"
               >
                 <Plus className="h-4 w-4" />
@@ -312,13 +347,13 @@ export default function AppShell({
             )}
             <LanguageSwitcher />
             <button
-              onClick={effectiveOnLogout}
-              disabled={effectiveLoggingOut}
+              onClick={handleLogout}
+              disabled={loggingOut}
               className="inline-flex items-center justify-center gap-2 px-4 py-2 min-w-24 h-10 rounded-lg border border-slate-600 text-slate-200 hover:bg-slate-800 transition-all disabled:opacity-60"
               title={t('actions.logout.title')}
             >
               <LogOut className="h-4 w-4" />
-              <span>{effectiveLoggingOut ? t('actions.logout.loading') : t('actions.logout.label')}</span>
+              <span>{loggingOut ? t('actions.logout.loading') : t('actions.logout.label')}</span>
             </button>
           </div>
         </header>
@@ -397,6 +432,8 @@ export default function AppShell({
         )}>
           {children}
         </main>
+
+        {showAddAgent && <AddAgentModal onClose={() => setShowAddAgent(false)} />}
 
         {/* Session Expiry Dialog */}
         {showExpiryDialog && (

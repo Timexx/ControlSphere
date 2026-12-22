@@ -129,6 +129,11 @@ const messages = {
     retry: 'Try again'
   },
   appShell: {
+    connection: {
+      live: 'Live',
+      lost: 'Connection lost',
+      lostHint: 'The page is not updating right now. Reconnecting …',
+    },
     nav: {
       dashboard: 'System overview',
       bulk: 'Bulk management',

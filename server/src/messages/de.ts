@@ -129,6 +129,11 @@ const messages = {
     retry: 'Erneut versuchen'
   },
   appShell: {
+    connection: {
+      live: 'Live verbunden',
+      lost: 'Verbindung unterbrochen',
+      lostHint: 'Die Anzeige aktualisiert sich gerade nicht. Neue Verbindung wird aufgebaut …',
+    },
     nav: {
       dashboard: 'System Übersicht',
       bulk: 'Bulk Management',
