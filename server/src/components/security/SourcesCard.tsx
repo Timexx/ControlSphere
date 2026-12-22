@@ -3,7 +3,7 @@
 import Link from 'next/link'
 import { useState } from 'react'
 import { useFormatter, useTranslations } from 'next-intl'
-import { sourceName } from '@/components/machine/security/source-name'
+import { useSourceName } from '@/components/machine/security/source-name'
 import { defaultVulnFilter, type VulnFilter } from '@/components/machine/security/tab-state'
 import { ButtonLink } from '@/components/ui/Button'
 import Card from '@/components/ui/Card'
@@ -29,6 +29,7 @@ type Props = {
 
 export default function SourcesCard({ found, failed, onRetry, machines, canWrite }: Props) {
   const t = useTranslations('security.sources')
+  const sourceName = useSourceName()
   const format = useFormatter()
   const [filter, setFilter] = useState<VulnFilter | null>(null)
   const [open, setOpen] = useState<string[]>([])

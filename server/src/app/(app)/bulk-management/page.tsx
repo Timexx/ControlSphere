@@ -28,7 +28,7 @@ export default function BulkManagementPage() {
 
   if (role === null) return <Loading label={t('loading')} />
   if (!mayChange(role)) {
-    return <div className="mt-6"><EmptyState icon={Lock} title={t('forbiddenTitle')} text={t('forbiddenText')} /></div>
+    return <div className="mt-6"><EmptyState heading icon={Lock} title={t('forbiddenTitle')} text={t('forbiddenText')} /></div>
   }
   return <BulkView />
 }

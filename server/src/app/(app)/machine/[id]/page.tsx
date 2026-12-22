@@ -39,7 +39,7 @@ function MachineLoader({ id }: { id: string }) {
   if (state === 'missing') {
     return (
       <div className="mt-6">
-        <EmptyState icon={ServerOff} title={t('missingTitle')} text={t('missingText')}>
+        <EmptyState heading icon={ServerOff} title={t('missingTitle')} text={t('missingText')}>
           <ButtonLink href="/">{t('overview')}</ButtonLink>
         </EmptyState>
       </div>
@@ -69,6 +69,12 @@ function MachineView({ machine, summary, latestAgentVersion, update }: ViewProps
   const t = useTranslations('machinePage.page')
   const { role } = useSession()
   const canWrite = role === 'admin' || role === 'user'
+
+  // The layout only knows "machine"; with several browser tabs the name matters
+  useEffect(() => {
+    document.title = `${machine.hostname} · ControlSphere`
+  }, [machine.hostname])
+
   const restartPending = summary?.restartPending ?? false
   const commands = useMachineCommands({ machineId: machine.id, hostname: machine.hostname, restartPending })
   const [commandOpen, setCommandOpen] = useState(false)

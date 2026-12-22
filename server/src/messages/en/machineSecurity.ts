@@ -1,4 +1,5 @@
 const machineSecurity = {
+  kernelName: 'Linux kernel',
   title: 'Security',
   lastCheck: 'Checked {time}',
   neverChecked: 'Never checked',

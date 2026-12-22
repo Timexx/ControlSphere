@@ -15,7 +15,7 @@ export default function ErrorScreen({ error, reset }: { error: Error & { digest?
 
   return (
     <div role="alert" className="mt-6">
-      <EmptyState icon={AlertCircle} title={t('error.title')} text={t('error.text')}>
+      <EmptyState heading icon={AlertCircle} title={t('error.title')} text={t('error.text')}>
         <Button variant="primary" icon={RefreshCw} onClick={reset}>{t('error.retry')}</Button>
         <ButtonLink href="/">{t('home')}</ButtonLink>
         {error.digest && (

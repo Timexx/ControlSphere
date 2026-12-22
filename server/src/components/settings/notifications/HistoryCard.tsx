@@ -51,7 +51,7 @@ export default function HistoryCard({ logs, failed, onReload }: Props) {
                 }
                 below={
                   <span className="block text-side tabular-nums text-mut">
-                    {format.dateTime(new Date(log.createdAt), { dateStyle: 'medium', timeStyle: 'short' })}
+                    {format.dateTime(new Date(log.createdAt), { dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23' })}
                   </span>
                 }
                 open={open === log.id}

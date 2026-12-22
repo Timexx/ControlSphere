@@ -67,7 +67,7 @@ export default function JobResult({ job, failed, onRetry, onAgain, onAbort, onDe
           <p className="mt-1 text-side text-mut">
             {t(job.mode === 'rolling' ? 'rolling' : 'parallel')}
             {', '}
-            {format.dateTime(new Date(job.createdAt), { dateStyle: 'medium', timeStyle: 'short' })}
+            {format.dateTime(new Date(job.createdAt), { dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23' })}
           </p>
           <div className="mt-1 flex flex-wrap gap-x-4">
             {isActive(job.status)

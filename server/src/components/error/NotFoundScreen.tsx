@@ -9,7 +9,7 @@ export default function NotFoundScreen() {
   const t = useTranslations('errorPages')
   return (
     <div className="mt-6">
-      <EmptyState icon={SearchX} title={t('notFound.title')} text={t('notFound.text')}>
+      <EmptyState heading icon={SearchX} title={t('notFound.title')} text={t('notFound.text')}>
         <ButtonLink href="/" variant="primary">{t('home')}</ButtonLink>
       </EmptyState>
     </div>

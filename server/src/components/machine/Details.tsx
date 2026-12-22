@@ -32,7 +32,7 @@ export default function Details({ machine, latestAgentVersion }: { machine: Mach
   if (machine.status !== 'online') {
     rows.push({
       label: t('lastSeen'),
-      value: format.dateTime(new Date(machine.lastSeen), { dateStyle: 'medium', timeStyle: 'short' }),
+      value: format.dateTime(new Date(machine.lastSeen), { dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23' }),
     })
   }
 

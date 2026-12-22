@@ -52,7 +52,7 @@ export default function HistoryTab({ machineId, version }: { machineId: string; 
               </span>
             </span>
             <time dateTime={log.createdAt} className="text-[14px] tabular-nums text-mut">
-              {format.dateTime(new Date(log.createdAt), { dateStyle: 'short', timeStyle: 'short' })}
+              {format.dateTime(new Date(log.createdAt), { dateStyle: 'short', timeStyle: 'short', hourCycle: 'h23' })}
             </time>
             {(user || command || raw) && (
               <span className="col-span-2 pl-6 text-side text-mut [overflow-wrap:anywhere]">

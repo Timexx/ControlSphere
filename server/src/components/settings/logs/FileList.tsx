@@ -29,7 +29,7 @@ export default function FileList({ files, selected, onSelect }: Props) {
             <span className="col-span-2 text-side tabular-nums text-mut">
               {t('fileMeta', {
                 size: formatBytes(file.size, 1),
-                date: format.dateTime(new Date(file.modifiedAt), { dateStyle: 'medium', timeStyle: 'short' }),
+                date: format.dateTime(new Date(file.modifiedAt), { dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23' }),
               })}
             </span>
           </button>

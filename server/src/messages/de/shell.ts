@@ -1,5 +1,6 @@
 const shell = {
   home: 'ControlSphere, zur Übersicht',
+  machineTitle: 'Maschine',
   nav: {
     label: 'Hauptnavigation',
     overview: 'Übersicht',

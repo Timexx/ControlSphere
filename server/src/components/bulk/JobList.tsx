@@ -65,7 +65,7 @@ export default function JobList({ jobs, failed, refreshing, openId, onReload, on
                 <p className="truncate font-mono text-side text-mut">{job.command}</p>
                 <p className="text-side tabular-nums text-mut">
                   {t('meta', {
-                    date: format.dateTime(new Date(job.createdAt), { dateStyle: 'medium', timeStyle: 'short' }),
+                    date: format.dateTime(new Date(job.createdAt), { dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23' }),
                     count: job.totalTargets,
                     mode: t(job.mode === 'rolling' ? 'rolling' : 'parallel'),
                   })}

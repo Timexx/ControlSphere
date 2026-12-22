@@ -1,11 +1,11 @@
 import type { Metadata } from 'next'
-import { cookies, headers } from 'next/headers'
+import { cookies } from 'next/headers'
 import { NextIntlClientProvider } from 'next-intl'
 import { GeistMono } from 'geist/font/mono'
 import { GeistSans } from 'geist/font/sans'
 import './globals.css'
-import { decrypt } from '@/lib/auth'
-import { resolveLocale, defaultLocale } from '@/i18n'
+import { defaultLocale } from '@/i18n'
+import { resolveRequestLocale } from '@/i18n/request-locale'
 import { parseTheme, THEME_COOKIE } from '@/theme/theme'
 
 export const metadata: Metadata = {
@@ -23,25 +23,6 @@ export const metadata: Metadata = {
     shortcut: '/favicon.ico?v=2',
   },
   manifest: '/site.webmanifest',
-}
-
-async function resolveRequestLocale() {
-  const cookieStore = await cookies()
-  const sessionToken = cookieStore.get('session')?.value
-  const localeCookie = cookieStore.get('NEXT_LOCALE')?.value
-  const acceptLanguage = (await headers()).get('accept-language')
-
-  let sessionLanguage: string | null = null
-  if (sessionToken) {
-    try {
-      const payload = await decrypt(sessionToken)
-      sessionLanguage = (payload as any)?.user?.language || null
-    } catch (error) {
-      console.error('Failed to resolve session language', error)
-    }
-  }
-
-  return resolveLocale(sessionLanguage ?? localeCookie, acceptLanguage)
 }
 
 export default async function RootLayout({

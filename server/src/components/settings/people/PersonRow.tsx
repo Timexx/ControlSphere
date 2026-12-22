@@ -37,7 +37,7 @@ export default function PersonRow({ person, ownName, open, onToggle, onAction }:
       below={
         <span className="block text-side tabular-nums text-mut">
           {person.lastLoginAt
-            ? t('lastLogin', { date: format.dateTime(new Date(person.lastLoginAt), { dateStyle: 'medium', timeStyle: 'short' }) })
+            ? t('lastLogin', { date: format.dateTime(new Date(person.lastLoginAt), { dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23' }) })
             : t('neverSignedIn')}
         </span>
       }

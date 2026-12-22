@@ -9,7 +9,7 @@ import { detailFields, type DetailField } from './audit-details'
 export default function AuditDetails({ entry }: { entry: AuditEntry }) {
   const t = useTranslations('auditLogs')
   const locale = useLocale()
-  const time = (value: string) => new Date(value).toLocaleString(locale, { dateStyle: 'medium', timeStyle: 'medium' })
+  const time = (value: string) => new Date(value).toLocaleString(locale, { dateStyle: 'medium', timeStyle: 'medium', hourCycle: 'h23' })
 
   const show = (field: DetailField) => {
     if (field.kind === 'time') return time(field.value)

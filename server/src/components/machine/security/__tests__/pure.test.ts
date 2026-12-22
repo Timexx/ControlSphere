@@ -10,12 +10,12 @@ import { updateCommand } from '../update-command'
 describe('sourceName', () => {
   it('names the kernel sources', () => {
     for (const name of ['linux', 'linux-signed', 'linux-signed-amd64', 'linux-signed-arm64']) {
-      expect(sourceName(name)).toBe('Linux-Kernel')
+      expect(sourceName(name, 'Kernel')).toBe('Kernel')
     }
   })
   it('leaves other packages alone', () => {
-    expect(sourceName('linux-firmware')).toBe('linux-firmware')
-    expect(sourceName('util-linux')).toBe('util-linux')
+    expect(sourceName('linux-firmware', 'Kernel')).toBe('linux-firmware')
+    expect(sourceName('util-linux', 'Kernel')).toBe('util-linux')
   })
 })
 

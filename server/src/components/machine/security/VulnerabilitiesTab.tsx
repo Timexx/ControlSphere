@@ -14,7 +14,7 @@ import Skeleton from '@/components/ui/Skeleton'
 import TextButton from '@/components/ui/TextButton'
 import type { MachineVulnerabilities, SourceVulnerabilities } from '@/types/overview'
 import { checkReasonKey } from './check-reason'
-import { sourceName } from './source-name'
+import { useSourceName } from './source-name'
 import { defaultVulnFilter, type VulnFilter } from './tab-state'
 import type { SecuritySummary } from './types'
 import type { UpdateTarget } from '../useMachineCommands'
@@ -52,6 +52,7 @@ export default function VulnerabilitiesTab({
   onInstall, busy, onRestart,
 }: Props) {
   const t = useTranslations('machineSecurity.vulnerabilities')
+  const sourceName = useSourceName()
   const tShared = useTranslations('machineSecurity')
   const tChecks = useTranslations('securityChecks')
   const format = useFormatter()

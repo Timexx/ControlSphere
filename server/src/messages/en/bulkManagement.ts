@@ -48,7 +48,7 @@ const bulkManagement = {
   targets: {
     label: 'Targets',
     selected: '{count} of {total} selected',
-    all: 'All that are online',
+    all: 'All online machines',
     clear: 'Clear selection',
     none: 'There are no machines yet.',
     offline: 'offline',
@@ -66,7 +66,7 @@ const bulkManagement = {
     batchSize: { label: 'Machines per wave', hint: 'This many work together.' },
     waitSeconds: { label: 'Pause in seconds', hint: 'Between two waves.' },
     stopOnFailurePercent: { label: 'Failure limit in percent', hint: 'If more of a wave fail, no further wave starts.' },
-    concurrency: { label: 'At most at once', hint: 'Machines working at the same time.' },
+    concurrency: { label: 'Machines at the same time', hint: 'At most this many work in parallel.' },
     timeoutMinutes: { label: 'Time limit in minutes', hint: 'Per machine. After that the command is stopped.' }
   },
   start: {

@@ -18,7 +18,7 @@ export default function AuditLogsPage() {
   if (role !== 'admin') {
     return (
       <div className="mt-6">
-        <EmptyState icon={Lock} title={t('forbidden.title')} text={t('forbidden.text')} />
+        <EmptyState heading icon={Lock} title={t('forbidden.title')} text={t('forbidden.text')} />
       </div>
     )
   }

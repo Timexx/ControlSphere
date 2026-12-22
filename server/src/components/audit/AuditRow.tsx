@@ -9,7 +9,6 @@ import {
 import Badge from '@/components/ui/Badge'
 import TextButton from '@/components/ui/TextButton'
 import { AREA_ACTIONS } from '@/lib/audit-areas'
-import { cn } from '@/lib/utils'
 import { AUDIT_AREAS, type AuditArea, type AuditEntry } from '@/types/audit'
 import AuditDetails from './AuditDetails'
 import { useAuditText } from './useAuditText'
@@ -41,14 +40,10 @@ export default function AuditRow({ entry }: { entry: AuditEntry }) {
 
   return (
     <div
-      className={cn(
-        'grid items-start gap-x-2.5 py-3',
-        locale === 'de' ? 'grid-cols-[46px_20px_minmax(0,1fr)]' : 'grid-cols-[66px_20px_minmax(0,1fr)]',
-        locale === 'de' ? 'page-md:grid-cols-[46px_20px_minmax(0,1fr)_auto]' : 'page-md:grid-cols-[66px_20px_minmax(0,1fr)_auto]',
-      )}
+      className="grid items-start gap-x-2.5 py-3 grid-cols-[46px_20px_minmax(0,1fr)] page-md:grid-cols-[46px_20px_minmax(0,1fr)_auto]"
     >
       <time dateTime={entry.createdAt} className="text-side tabular-nums text-mut">
-        {date.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })}
+        {date.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })}
       </time>
       <Icon size={18} className="mt-0.5 text-mut" aria-hidden />
       <p className="min-w-0 text-ink [overflow-wrap:anywhere]">
@@ -56,6 +51,8 @@ export default function AuditRow({ entry }: { entry: AuditEntry }) {
         {!sentence.namesMachine && machine && href && (
           <> · <Link href={href} className={linkClass}>{machine.hostname}</Link></>
         )}
+        {/* The space keeps the words apart for screen readers and when copying */}
+        {entry.severity !== 'info' && ' '}
         {entry.severity !== 'info' && (
           <span className="ml-2 inline-block">
             <Badge tone={entry.severity === 'critical' ? 'crit' : 'warn'}>{t(`severity.${entry.severity}`)}</Badge>

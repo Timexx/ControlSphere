@@ -33,7 +33,7 @@ export default function EventRow({
   const Icon = resolved ? Check : group.severity === 'low' || group.severity === 'info' ? Info : AlertTriangle
   const tone = resolved ? 'text-ok' : severityText[group.severity]
   const fix = !resolved && !isWindows ? SSH_FIXES[event.kind] : undefined
-  const when = (value: string) => format.dateTime(new Date(value), { dateStyle: 'medium', timeStyle: 'short' })
+  const when = (value: string) => format.dateTime(new Date(value), { dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23' })
   const count = group.ids.length
 
   return (
