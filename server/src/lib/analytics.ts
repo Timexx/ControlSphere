@@ -158,7 +158,8 @@ export function computeSMAWindow(rangeHours: number, pointCount: number): number
   if (rangeHours <= 24) return 12
   if (rangeHours <= 7 * 24) return 24
   if (rangeHours <= 30 * 24) return 48
-  return 72
+  if (rangeHours <= 90 * 24) return 72
+  return 14 // one point per day
 }
 
 export function calculateSMA(

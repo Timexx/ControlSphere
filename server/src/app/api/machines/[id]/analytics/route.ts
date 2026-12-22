@@ -1,74 +1,22 @@
 import { NextRequest, NextResponse } from 'next/server'
-import type { Metric } from '@prisma/client'
 import { prisma } from '@/lib/prisma'
 import { guardMachineAccess } from '@/lib/route-guards'
 
-const RANGE_TO_HOURS: Record<string, number> = {
-  '24h': 24,
-  '7d': 24 * 7,
-  '30d': 24 * 30,
-  '90d': 24 * 90,
+// resolution: MetricRollup minutes, null reads raw values (only kept for 7 days). bucket: minutes per point
+const RANGES = {
+  '24h': { hours: 24, resolution: null, bucket: 2 },
+  '7d': { hours: 168, resolution: 5, bucket: 15 },
+  '30d': { hours: 720, resolution: 60, bucket: 60 },
+  '90d': { hours: 2160, resolution: 60, bucket: 180 },
+  '1y': { hours: 8760, resolution: 1440, bucket: 1440 },
 }
 
-function parseRange(rangeParam: string | null) {
-  if (!rangeParam) return { rangeKey: '7d', hours: RANGE_TO_HOURS['7d'] }
-  if (RANGE_TO_HOURS[rangeParam]) {
-    return { rangeKey: rangeParam, hours: RANGE_TO_HOURS[rangeParam] }
-  }
-  return { rangeKey: '7d', hours: RANGE_TO_HOURS['7d'] }
-}
-
-interface BucketedMetric extends Metric {
-  peakCpu: number
-  peakRam: number
-  peakDisk: number
-}
-
-function bucketAverage(points: Metric[], bucketSize: number) {
-  if (bucketSize <= 1) {
-    const enriched: BucketedMetric[] = points.map((p) => ({
-      ...p,
-      peakCpu: p.cpuUsage,
-      peakRam: p.ramUsage,
-      peakDisk: p.diskUsage,
-    }))
-    return { points: enriched, bucketSize }
-  }
-
-  const averaged: BucketedMetric[] = []
-
-  for (let i = 0; i < points.length; i += bucketSize) {
-    const slice = points.slice(i, i + bucketSize)
-    const base = slice[slice.length - 1]
-
-    const avg: BucketedMetric = {
-      ...base,
-      cpuUsage: average(slice, 'cpuUsage'),
-      ramUsage: average(slice, 'ramUsage'),
-      ramTotal: average(slice, 'ramTotal'),
-      ramUsed: average(slice, 'ramUsed'),
-      diskUsage: average(slice, 'diskUsage'),
-      diskTotal: average(slice, 'diskTotal'),
-      diskUsed: average(slice, 'diskUsed'),
-      uptime: Math.round(average(slice, 'uptime')),
-      peakCpu: Math.max(...slice.map((p) => p.cpuUsage)),
-      peakRam: Math.max(...slice.map((p) => p.ramUsage)),
-      peakDisk: Math.max(...slice.map((p) => p.diskUsage)),
-    }
-
-    averaged.push(avg)
-  }
-
-  return { points: averaged, bucketSize }
-}
-
-function average(points: Metric[], key: keyof Metric) {
-  if (points.length === 0) return 0
-  const total = points.reduce((sum, point) => {
-    const value = point[key]
-    return typeof value === 'number' ? sum + value : sum
-  }, 0)
-  return total / points.length
+interface Row {
+  timestamp: Date
+  cpuUsage: number
+  ramUsage: number
+  diskUsage: number
+  samples: number
 }
 
 export async function GET(
@@ -79,64 +27,50 @@ export async function GET(
   const guard = await guardMachineAccess(id, 'read')
   if (!guard.ok) return guard.response
   try {
-    const { searchParams } = new URL(request.url)
-    const rangeData = parseRange(searchParams.get('range'))
-    const maxPoints = Math.min(
-      2000,
-      Math.max(parseInt(searchParams.get('maxPoints') || '720', 10) || 720, 120)
-    )
+    const range = new URL(request.url).searchParams.get('range') ?? ''
+    const rangeKey = Object.hasOwn(RANGES, range) ? (range as keyof typeof RANGES) : '7d'
+    const { hours, resolution, bucket } = RANGES[rangeKey]
 
-    const startTime = new Date(Date.now() - rangeData.hours * 60 * 60 * 1000)
-    const fetchCap = Math.min(maxPoints * 14, 10_000)
+    // Start on a point boundary so that the first point is complete
+    const step = bucket * 60_000
+    const start = new Date(Math.floor((Date.now() - hours * 3_600_000) / step) * step)
+    // Without the Z: the columns hold UTC without time zone, a Date would depend on the session time zone
+    const since = start.toISOString().slice(0, -1)
 
-    const metrics = await prisma.metric.findMany({
-      where: {
-        machineId: id,
-        timestamp: { gte: startTime },
-      },
-      orderBy: { timestamp: 'desc' },
-      take: fetchCap,
-    })
-
-    // No metrics recorded for the window
-    if (!metrics.length) {
-      return NextResponse.json({
-        points: [],
-        rawCount: 0,
-        bucketSize: 1,
-        rangeKey: rangeData.rangeKey,
-        rangeHours: rangeData.hours,
-      })
-    }
-
-    // Sort ascending for the chart
-    const ordered = metrics.reverse()
-    const bucketSize = Math.max(1, Math.ceil(ordered.length / maxPoints))
-    const { points, bucketSize: appliedBucket } = bucketAverage(ordered, bucketSize)
-
-    const serialized = (points as BucketedMetric[]).map((point) => ({
-      id: point.id,
-      machineId: point.machineId,
-      cpuUsage: point.cpuUsage,
-      ramUsage: point.ramUsage,
-      ramTotal: point.ramTotal,
-      ramUsed: point.ramUsed,
-      diskUsage: point.diskUsage,
-      diskTotal: point.diskTotal,
-      diskUsed: point.diskUsed,
-      uptime: point.uptime,
-      peakCpu: point.peakCpu,
-      peakRam: point.peakRam,
-      peakDisk: point.peakDisk,
-      timestamp: point.timestamp instanceof Date ? point.timestamp.toISOString() : new Date(point.timestamp).toISOString(),
-    }))
+    // GROUP BY 1: a repeated date_bin would get its own parameter and not match the SELECT expression
+    const rows = resolution === null
+      ? await prisma.$queryRaw<Row[]>`
+          SELECT date_bin(make_interval(mins => ${bucket}::int), "timestamp", TIMESTAMP '2000-01-01') AS "timestamp",
+            round(avg("cpuUsage")::numeric, 2)::float8 AS "cpuUsage",
+            round(avg("ramUsage")::numeric, 2)::float8 AS "ramUsage",
+            round(avg("diskUsage")::numeric, 2)::float8 AS "diskUsage",
+            count(*)::int AS "samples"
+          FROM "Metric"
+          WHERE "machineId" = ${id} AND "timestamp" >= ${since}::timestamp
+          GROUP BY 1
+          ORDER BY 1`
+      : await prisma.$queryRaw<Row[]>`
+          SELECT date_bin(make_interval(mins => ${bucket}::int), "bucketStart", TIMESTAMP '2000-01-01') AS "timestamp",
+            round((sum("cpuAvg" * "samples") / sum("samples"))::numeric, 2)::float8 AS "cpuUsage",
+            round((sum("ramAvg" * "samples") / sum("samples"))::numeric, 2)::float8 AS "ramUsage",
+            round((sum("diskAvg" * "samples") / sum("samples"))::numeric, 2)::float8 AS "diskUsage",
+            sum("samples")::int AS "samples"
+          FROM "MetricRollup"
+          WHERE "machineId" = ${id} AND "resolution" = ${resolution}::int AND "bucketStart" >= ${since}::timestamp
+          GROUP BY 1
+          ORDER BY 1`
 
     return NextResponse.json({
-      points: serialized,
-      rawCount: metrics.length,
-      bucketSize: appliedBucket,
-      rangeKey: rangeData.rangeKey,
-      rangeHours: rangeData.hours,
+      points: rows.map(({ timestamp, cpuUsage, ramUsage, diskUsage }) => ({
+        timestamp: timestamp.toISOString(),
+        cpuUsage,
+        ramUsage,
+        diskUsage,
+      })),
+      bucketMinutes: bucket,
+      sampleCount: rows.reduce((sum, row) => sum + row.samples, 0),
+      rangeKey,
+      rangeHours: hours,
     })
   } catch (error) {
     console.error('Error fetching historical analytics:', error)

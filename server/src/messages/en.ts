@@ -315,7 +315,8 @@ const messages = {
       },
       error: 'Failed to load analytics',
       trend: {
-        flat: 'flat'
+        flat: 'flat',
+        perDay: '%/day'
       },
       statuses: {
         noData: 'No data',
@@ -335,10 +336,7 @@ const messages = {
         hours: '{value} hrs',
         minutes: '{value} min'
       },
-      downsample: {
-        compacted: 'Downsample x{bucket} ({raw} raw points)',
-        raw: '{raw} raw points'
-      },
+      downsample: '{interval} per point, from {samples} readings',
       confidence: {
         label: 'Confidence',
         high: 'High (R²≥0.7)',
