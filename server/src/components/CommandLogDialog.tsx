@@ -1,7 +1,29 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
-import { X, CheckCircle, XCircle, Loader2 } from 'lucide-react'
+import { useEffect, useId, useRef, useState } from 'react'
+import { useTranslations } from 'next-intl'
+import { CheckCircle, Loader2, X, XCircle } from 'lucide-react'
+import { cn } from '@/lib/utils'
+import CommandOutput from '@/components/command/CommandOutput'
+import { useCommandResult } from '@/components/command/useCommandResult'
+
+const REASONS = new Set([
+  'timeout', 'cancelled', 'agent_stopped', 'agent_restarted', 'agent_disconnected',
+  'no_response', 'start_failed', 'signature', 'clock', 'format',
+])
+
+const ERROR_CODES = new Set([
+  'agent_offline', 'agent_too_old', 'machine_key_missing', 'duplicate_command', 'dispatch_failed',
+  'step_up_required', 'forbidden', 'not_found', 'overflow', 'no_packages', 'unsupported_packages', 'unknown',
+])
+
+/** The server reports a failed agent update after 6 minutes; this covers a lost message. */
+const AGENT_UPDATE_SILENT_MS = 7 * 60_000
+
+function formatDuration(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000))
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
+}
 
 interface CommandLogDialogProps {
   command: string
@@ -9,6 +31,7 @@ interface CommandLogDialogProps {
   socket: WebSocket | null
   machineId: string
   commandId: string
+  kind?: 'command' | 'agentUpdate'
 }
 
 export default function CommandLogDialog({
@@ -16,192 +39,121 @@ export default function CommandLogDialog({
   onClose,
   socket,
   machineId,
-  commandId
+  commandId,
+  kind = 'command',
 }: CommandLogDialogProps) {
-  const [logs, setLogs] = useState<string>('')
-  const [isRunning, setIsRunning] = useState(true)
-  const [exitCode, setExitCode] = useState<number | null>(null)
-  const logRef = useRef<HTMLDivElement>(null)
+  const t = useTranslations('remote.command')
+  const tError = useTranslations('remote.error')
+  const result = useCommandResult(socket, machineId, commandId)
+  const titleId = useId()
+  const closeRef = useRef<HTMLButtonElement>(null)
+  const [now, setNow] = useState(() => Date.now())
+
+  const { state, exitCode, startedAt, finishedAt, connected } = result
+  const ended = state === 'finished' || state === 'refused'
+  const agentUpdate = kind === 'agentUpdate'
 
   useEffect(() => {
-    if (!socket) return
-    
-    // Check if this is an agent update command (calculated once)
-    const cmd = command.toLowerCase().trim()
-    const isAgentUpdate = cmd.includes('agent update') || cmd.includes('install-agent.sh')
+    closeRef.current?.focus()
+  }, [])
 
-    const handleMessage = (event: MessageEvent) => {
-      try {
-        const data = JSON.parse(event.data)
-        
-        const isCommandOutput = 
-          (data.type === 'command_output' || data.type === 'command_response') &&
-          data.machineId === machineId && 
-          data.commandId === commandId
-        const isCommandCompleted = 
-          data.type === 'command_completed' &&
-          data.machineId === machineId &&
-          data.commandId === commandId
-        
-        // Agent updates: the server reports the result via command_completed
-        // (success after the new agent registered, failure, rollback or its own
-        // timeout). "Machine online" is NOT a success signal: after a rollback
-        // the OLD agent comes back online.
-
-        if (isCommandOutput) {
-          if (data.output) {
-            setLogs(prev => prev + data.output)
-          }
-          
-          // For agent updates: only mark complete on explicit completed=true,
-          // ignore intermediate exitCode values (they are always 0 for status messages)
-          if (data.completed) {
-            setIsRunning(false)
-            setExitCode(data.exitCode ?? 0)
-          } else if (!isAgentUpdate && data.exitCode !== undefined && data.exitCode !== 0) {
-            // For non-update commands, a non-zero exit code in a stream message 
-            // can indicate completion
-            setExitCode(data.exitCode)
-          }
-        }
-
-        if (isCommandCompleted) {
-          setIsRunning(false)
-          setExitCode(prev => data.exitCode ?? prev)
-        }
-      } catch (error) {
-        console.error('Failed to parse message:', error)
-      }
-    }
-
-    socket.addEventListener('message', handleMessage)
-    
-    // Last-resort fallback for agent updates. The server reports failure after
-    // 6 minutes itself (AGENT_UPDATE_TIMEOUT_MS); a rollback takes ~3.5 minutes.
-    // This only fires if that message never reaches the browser (e.g. the
-    // WebSocket reconnected in between).
-    let timeoutId: ReturnType<typeof setTimeout> | null = null
-    if (isAgentUpdate) {
-      timeoutId = setTimeout(() => {
-        setLogs(prev => prev + '\n\n⚠️ Keine Rückmeldung vom Server innerhalb von 7 Minuten.\n' +
-          'Den aktuellen Stand (Agent-Version, online/offline) zeigt die Maschinenseite nach dem Neuladen.\n')
-        setIsRunning(false)
-        setExitCode(prev => prev ?? -1)
-      }, 7 * 60_000)
-    }
-
-    return () => {
-      socket.removeEventListener('message', handleMessage)
-      if (timeoutId) clearTimeout(timeoutId)
-    }
-  }, [socket, machineId, commandId, command])
-
-  // Auto-scroll to bottom when new logs arrive
   useEffect(() => {
-    if (logRef.current) {
-      logRef.current.scrollTop = logRef.current.scrollHeight
-    }
-  }, [logs])
+    if (ended) return
+    setNow(Date.now())
+    const interval = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(interval)
+  }, [ended, startedAt])
 
-  const getStatusColor = () => {
-    if (isRunning) return 'text-cyan-300'
-    if (exitCode === 0 || (exitCode === null && !isRunning)) return 'text-emerald-300'
-    // Exit code -1 for reboot/shutdown/etc is expected
-    if (exitCode === -1 && isSystemCommand()) return 'text-emerald-300'
-    return 'text-red-400'
-  }
-
-  const getStatusIcon = () => {
-    if (isRunning) return <Loader2 className="h-5 w-5 animate-spin" />
-    if (exitCode === 0 || (exitCode === null && !isRunning)) return <CheckCircle className="h-5 w-5" />
-    if (exitCode === -1 && isSystemCommand()) return <CheckCircle className="h-5 w-5" />
-    return <XCircle className="h-5 w-5" />
-  }
-
-  const getStatusText = () => {
-    if (isRunning) {
-      if (isAgentUpdateCommand()) {
-        return 'Agent Update läuft... (Warte auf Reconnect)'
-      }
-      return 'Wird ausgeführt...'
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose()
     }
-    if (exitCode === 0) {
-      return 'Erfolgreich abgeschlossen'
-    }
-    if (exitCode === -1 && isSystemCommand()) {
-      return 'System-Befehl ausgeführt (Verbindung unterbrochen)'
-    }
-    if (exitCode === null) return 'Abgeschlossen'
-    return `Fehlgeschlagen (Exit Code: ${exitCode})`
-  }
+    document.addEventListener('keydown', handleKeyDown)
+    return () => document.removeEventListener('keydown', handleKeyDown)
+  }, [onClose])
 
-  const isSystemCommand = () => {
-    const cmd = command.toLowerCase().trim()
-    return cmd === 'reboot' || 
-           cmd === 'shutdown' || 
-           cmd.startsWith('reboot ') || 
-           cmd.startsWith('shutdown ') ||
-           cmd.includes('systemctl reboot') ||
-           cmd.includes('systemctl poweroff') ||
-           cmd.includes('init 6') ||
-           // Windows reboot/shutdown commands
-           cmd.includes('shutdown /r') ||
-           cmd.includes('shutdown /s') ||
-           cmd.includes('restart-computer') ||
-           cmd.includes('stop-computer')
-  }
-  
-  const isAgentUpdateCommand = () => {
-    const cmd = command.toLowerCase().trim()
-    return cmd.includes('agent update') || cmd.includes('install-agent.sh')
-  }
+  const reason = result.reason && REASONS.has(result.reason) ? result.reason : null
+  const errorText = result.errorCode
+    ? tError(ERROR_CODES.has(result.errorCode) ? result.errorCode : 'unknown')
+    : null
+  const succeeded = state === 'finished' && exitCode === 0 && !reason
+  const duration = formatDuration((finishedAt ?? now) - startedAt)
+  const silent = agentUpdate && !ended && now - startedAt >= AGENT_UPDATE_SILENT_MS
+
+  let statusText: string
+  if (state === 'refused') statusText = t('refused')
+  else if (state === 'finished') {
+    if (succeeded) statusText = t('success')
+    else statusText = reason ? t(`reason.${reason}`) : t('failed', { code: exitCode ?? '?' })
+  } else if (agentUpdate) statusText = t('agentUpdate')
+  else statusText = t(state === 'cancelling' ? 'cancelling' : 'running')
+
+  const statusColor = !ended ? 'text-cyan-300' : succeeded ? 'text-emerald-300' : 'text-red-400'
+  const StatusIcon = !ended ? Loader2 : succeeded ? CheckCircle : XCircle
 
   return (
     <div className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-      <div className="rounded-xl border border-slate-800 bg-[#0d141b] shadow-lg max-w-4xl w-full max-h-[80vh] flex flex-col">
-        {/* Header */}
-        <div className="flex items-center justify-between p-6 border-b border-slate-800">
-          <div>
-            <h2 className="text-xl font-semibold text-white">Command Ausführung</h2>
-            <p className="text-sm text-slate-400 font-mono mt-1">{command}</p>
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        className="rounded-xl border border-slate-800 bg-[#0d141b] shadow-lg max-w-4xl w-full max-h-[80vh] flex flex-col overflow-hidden"
+      >
+        <div className="flex items-start justify-between gap-4 p-6 border-b border-slate-800">
+          <div className="min-w-0">
+            <h2 id={titleId} className="text-xl font-semibold text-white">{t('title')}</h2>
+            <p className="text-sm text-slate-400 font-mono mt-1 max-h-24 overflow-y-auto whitespace-pre-wrap break-all">
+              {command}
+            </p>
           </div>
           <button
+            type="button"
             onClick={onClose}
+            aria-label={t(ended ? 'close' : 'closeRunning')}
             className="p-2 hover:bg-slate-800 rounded-lg transition-colors"
           >
             <X className="h-5 w-5 text-slate-400 hover:text-white" />
           </button>
         </div>
 
-        {/* Status */}
-        <div className={`px-6 py-3 border-b border-slate-800 flex items-center space-x-2 ${getStatusColor()}`}>
-          {getStatusIcon()}
-          <span className="font-medium">{getStatusText()}</span>
-        </div>
-
-        {/* Logs */}
-        <div 
-          ref={logRef}
-          className="flex-1 overflow-y-auto p-6 bg-[#0f161d] font-mono text-sm text-cyan-300"
-          style={{ minHeight: '400px' }}
-        >
-          {logs ? (
-            <pre className="whitespace-pre-wrap break-words">{logs}</pre>
-          ) : (
-            <div className="flex items-center justify-center h-full text-slate-500">
-              <Loader2 className="h-8 w-8 animate-spin" />
+        <div className="px-6 py-3 border-b border-slate-800 space-y-1">
+          <div className="flex items-center justify-between gap-4">
+            <div className={cn('flex items-center space-x-2', statusColor)}>
+              <StatusIcon className={cn('h-5 w-5 shrink-0', !ended && 'animate-spin')} />
+              <span aria-live="polite" className="font-medium">
+                {statusText}
+                {state === 'refused' && errorText && <span className="block font-normal">{errorText}</span>}
+              </span>
             </div>
-          )}
+            <span className="shrink-0 text-sm text-slate-400 tabular-nums">{t('duration', { duration })}</span>
+          </div>
+          <div aria-live="polite" className="text-sm">
+            {!ended && errorText && <p className="text-red-400">{errorText}</p>}
+            {!ended && !connected && <p className="text-amber-300">{t('disconnected')}</p>}
+            {silent && <p className="text-amber-300">{t('agentUpdateSilent')}</p>}
+          </div>
         </div>
 
-        {/* Footer */}
-        <div className="p-6 border-t border-slate-800 flex justify-end">
+        <CommandOutput result={result} className="grow shrink basis-[400px] min-h-[8rem]" />
+
+        <div className="p-6 border-t border-slate-800 flex flex-wrap justify-end gap-3">
+          {!ended && !agentUpdate && (
+            <button
+              type="button"
+              onClick={result.cancel}
+              disabled={state !== 'running' || !connected}
+              className="px-4 py-2 bg-red-600 text-white rounded-lg hover:bg-red-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {t('cancel')}
+            </button>
+          )}
           <button
+            ref={closeRef}
+            type="button"
             onClick={onClose}
-            disabled={isRunning}
-            className="px-4 py-2 bg-cyan-600 text-white rounded-lg hover:bg-cyan-500 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+            className="px-4 py-2 bg-cyan-600 text-white rounded-lg hover:bg-cyan-500 transition-colors"
           >
-            {isRunning ? 'Läuft noch...' : 'Schließen'}
+            {t(ended ? 'close' : 'closeRunning')}
           </button>
         </div>
       </div>

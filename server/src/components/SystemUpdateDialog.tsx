@@ -21,6 +21,9 @@ import {
   ScanLine,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { newRequestId } from '@/lib/request-id'
+import CommandOutput from '@/components/command/CommandOutput'
+import { useCommandResult } from '@/components/command/useCommandResult'
 
 interface VMPackage {
   id: string
@@ -28,6 +31,12 @@ interface VMPackage {
   version: string
   manager: string | null
   status: string
+}
+
+/** What to update; the server looks up the names and builds the command. */
+interface UpdateRequest {
+  packages: string[] | 'all'
+  label: string
 }
 
 interface SystemUpdateDialogProps {
@@ -38,52 +47,15 @@ interface SystemUpdateDialogProps {
   onClose: () => void
 }
 
-function buildUpdateCommand(pkg: VMPackage): string {
-  const mgr = (pkg.manager || 'apt').toLowerCase()
-  switch (mgr) {
-    case 'apt':
-    case 'apt-get':
-      return `sudo apt-get install --only-upgrade -y ${pkg.name}`
-    case 'yum':
-      return `sudo yum update -y ${pkg.name}`
-    case 'dnf':
-      return `sudo dnf upgrade -y ${pkg.name}`
-    case 'apk':
-      return `sudo apk add --upgrade ${pkg.name}`
-    case 'pacman':
-      return `sudo pacman -S --noconfirm ${pkg.name}`
-    case 'winget':
-      return `winget upgrade --id ${pkg.name} --silent`
-    case 'choco':
-    case 'chocolatey':
-      return `choco upgrade ${pkg.name} -y`
-    default:
-      return `sudo apt-get install --only-upgrade -y ${pkg.name}`
-  }
-}
-
-function buildUpdateAllCommand(pkgs: VMPackage[]): string {
-  const managers = new Set(pkgs.map(p => (p.manager || 'apt').toLowerCase()))
-  const cmds: string[] = []
-
-  if (managers.has('apt') || managers.has('apt-get')) {
-    cmds.push('sudo apt-get update && sudo apt-get upgrade -y')
-  } else if (managers.has('dnf')) {
-    cmds.push('sudo dnf upgrade -y')
-  } else if (managers.has('yum')) {
-    cmds.push('sudo yum update -y')
-  } else if (managers.has('apk')) {
-    cmds.push('sudo apk upgrade')
-  } else if (managers.has('pacman')) {
-    cmds.push('sudo pacman -Syu --noconfirm')
-  } else if (managers.has('winget')) {
-    cmds.push('winget upgrade --all --silent')
-  } else {
-    cmds.push('sudo apt-get update && sudo apt-get upgrade -y')
-  }
-
-  return cmds.join(' && ')
-}
+const REASONS = new Set([
+  'timeout', 'cancelled', 'agent_stopped', 'agent_restarted', 'agent_disconnected',
+  'no_response', 'start_failed', 'signature', 'clock', 'format',
+])
+const ERROR_CODES = new Set([
+  'agent_offline', 'agent_too_old', 'machine_key_missing', 'duplicate_command', 'dispatch_failed',
+  'step_up_required', 'forbidden', 'not_found', 'no_packages', 'unsupported_packages',
+])
+const translated = (known: Set<string>, key: string | null, fallback: string) => (key && known.has(key) ? key : fallback)
 
 function StatusPill({ status }: { status: string }) {
   const t = useTranslations('machine.systemUpdateDialog')
@@ -256,30 +228,15 @@ export default function SystemUpdateDialog({
   const [searchQuery, setSearchQuery] = useState('')
   const [mounted, setMounted] = useState(false)
 
-  // Auth
-  const [showAuth, setShowAuth] = useState(false)
-  const [authLabel, setAuthLabel] = useState('')
-  const [pendingCommand, setPendingCommand] = useState<string | null>(null)
-
-  // Terminal state
-  const terminalContainerRef = useRef<HTMLDivElement>(null)
-  const xtermRef = useRef<any>(null)
-  const fitAddonRef = useRef<any>(null)
-  const sessionIdRef = useRef<string | null>(null)
-  const hasSpawnedRef = useRef(false)
-  const terminalInitialized = useRef(false)
-  const promptTailRef = useRef<{ value: string }>({ value: '' })
-
-  const [terminalStarted, setTerminalStarted] = useState(false)
-  const [terminalReady, setTerminalReady] = useState(false)
-  const [activePackage, setActivePackage] = useState<string | null>(null)
+  const tCommand = useTranslations('remote.command')
+  const tError = useTranslations('remote.error')
+  const [loadFailed, setLoadFailed] = useState(false)
+  const [asking, setAsking] = useState<UpdateRequest | null>(null)
+  const [run, setRun] = useState<(UpdateRequest & { commandId: string }) | null>(null)
   const [scanToast, setScanToast] = useState(false)
-  const activePackageRef = useRef<string | null>(null)
-
-  // Keep ref in sync so the terminal message handler (closure) can read current value
-  useEffect(() => {
-    activePackageRef.current = activePackage
-  }, [activePackage])
+  const result = useCommandResult(socket, machineId, run?.commandId ?? '')
+  const busy = run !== null && (result.state === 'running' || result.state === 'cancelling')
+  const isUpdating = (id: string) => busy && run !== null && (run.packages === 'all' || run.packages.includes(id))
 
   useEffect(() => {
     setMounted(true)
@@ -291,16 +248,18 @@ export default function SystemUpdateDialog({
   // Close on Escape
   useEffect(() => {
     const handle = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !showAuth) onClose()
+      if (e.key === 'Escape' && !asking) onClose()
     }
     document.addEventListener('keydown', handle)
     return () => document.removeEventListener('keydown', handle)
-  }, [onClose, showAuth])
+  }, [onClose, asking])
 
   const fetchPackages = async () => {
     setLoading(true)
+    setLoadFailed(false)
     try {
       const res = await fetch(`/api/vms/${machineId}/packages?all=true&status=security_update,update_available`)
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data = await res.json()
       const updatable = (data.packages || []).filter(
         (p: VMPackage) => p.status === 'update_available' || p.status === 'security_update'
@@ -313,176 +272,26 @@ export default function SystemUpdateDialog({
       setPackages(updatable)
     } catch (e) {
       console.error('Failed to fetch packages:', e)
+      setLoadFailed(true)
     } finally {
       setLoading(false)
     }
   }
 
-  // Initialize xterm.js terminal inline
-  const initTerminal = useCallback(async () => {
-    if (!terminalContainerRef.current || !socket || terminalInitialized.current) return
-    terminalInitialized.current = true
-    setTerminalStarted(true)
-
-    try {
-      const { Terminal: XTerm } = await import('xterm')
-      const { FitAddon } = await import('xterm-addon-fit')
-
-      const term = new XTerm({
-        cursorBlink: true,
-        cursorStyle: 'block',
-        fontSize: 13,
-        fontFamily: 'Menlo, Monaco, "Courier New", monospace',
-        scrollback: 10000,
-        allowProposedApi: true,
-        theme: {
-          background: '#0a1018',
-          foreground: '#d4d4d4',
-          cursor: '#ffffff',
-          black: '#000000',
-          red: '#cd3131',
-          green: '#0dbc79',
-          yellow: '#e5e510',
-          blue: '#2472c8',
-          magenta: '#bc3fbc',
-          cyan: '#11a8cd',
-          white: '#e5e5e5',
-          brightBlack: '#666666',
-          brightRed: '#f14c4c',
-          brightGreen: '#23d18b',
-          brightYellow: '#f5f543',
-          brightBlue: '#3b8eea',
-          brightMagenta: '#d670d6',
-          brightCyan: '#29b8db',
-          brightWhite: '#e5e5e5',
-        },
-      })
-
-      const fitAddon = new FitAddon()
-      term.loadAddon(fitAddon)
-      term.open(terminalContainerRef.current)
-      xtermRef.current = term
-      fitAddonRef.current = fitAddon
-
-      const fit = () => {
-        try {
-          fitAddon.fit()
-          if (socket.readyState === WebSocket.OPEN && sessionIdRef.current) {
-            socket.send(JSON.stringify({
-              type: 'terminal_resize',
-              machineId,
-              sessionId: sessionIdRef.current,
-              cols: term.cols,
-              rows: term.rows,
-            }))
-          }
-        } catch {}
+  // A finished scan replaces the package list
+  useEffect(() => {
+    if (!socket) return
+    const onMessage = (event: MessageEvent) => {
+      try {
+        const data = JSON.parse(event.data)
+        if (data.type === 'scan_completed' && data.machineId === machineId) void fetchPackages()
+      } catch {
+        // not for us
       }
-
-      requestAnimationFrame(() => { setTimeout(fit, 50); setTimeout(fit, 300) })
-      const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(fit) : null
-      ro?.observe(terminalContainerRef.current)
-      window.addEventListener('resize', fit)
-
-      // Send keyboard input to PTY
-      term.onData((data) => {
-        if (socket.readyState === WebSocket.OPEN && sessionIdRef.current) {
-          socket.send(JSON.stringify({
-            type: 'terminal_input',
-            machineId,
-            sessionId: sessionIdRef.current,
-            data,
-          }))
-        }
-      })
-      term.onBinary((data) => {
-        if (socket.readyState === WebSocket.OPEN && sessionIdRef.current) {
-          socket.send(JSON.stringify({
-            type: 'terminal_input',
-            machineId,
-            sessionId: sessionIdRef.current,
-            data,
-          }))
-        }
-      })
-
-      // Detect shell prompt in raw terminal output to clear the active-package badge.
-      // Strip ANSI escape codes, then check if the tail ends with a typical prompt char.
-      const ANSI_RE = /\x1b\[[0-9;]*[a-zA-Z]|\x1b\][^\x07]*\x07|\x1b[()][AB012]/g
-      const detectPrompt = (raw: string) => {
-        const clean = raw.replace(ANSI_RE, '')
-        promptTailRef.current.value = (promptTailRef.current.value + clean).slice(-80)
-        // Match a shell prompt: ends with "$ ", "# ", "> " (with optional trailing spaces/CR)
-        return /[#$>]\s{0,4}$/.test(promptTailRef.current.value)
-      }
-
-      // Handle incoming messages
-      const handleMessage = (event: MessageEvent) => {
-        try {
-          const msg = JSON.parse(event.data)
-
-          if (msg.type === 'terminal_session_created') {
-            sessionIdRef.current = msg.sessionId
-            setTerminalReady(true)
-            return
-          }
-
-          if (
-            (msg.type === 'terminal_output' || msg.type === 'terminal_data') &&
-            msg.sessionId === sessionIdRef.current
-          ) {
-            const out = msg.output || msg.data
-            if (out) {
-              term.write(out)
-              // If a command was running and the shell prompt reappears, mark it done
-              if (activePackageRef.current && detectPrompt(out)) {
-                setActivePackage(null)
-              }
-            }
-          }
-        } catch {}
-      }
-      socket.addEventListener('message', handleMessage)
-
-      // Spawn the shell
-      const spawnShell = () => {
-        if (socket.readyState === WebSocket.OPEN && !hasSpawnedRef.current) {
-          hasSpawnedRef.current = true
-          term.write(t('terminalConnectingMsg') + '\r\n')
-          socket.send(JSON.stringify({ type: 'spawn_terminal', machineId }))
-        } else if (socket.readyState !== WebSocket.OPEN && !hasSpawnedRef.current) {
-          setTimeout(spawnShell, 100)
-        }
-      }
-      spawnShell()
-
-      return () => {
-        window.removeEventListener('resize', fit)
-        ro?.disconnect()
-        socket.removeEventListener('message', handleMessage)
-        term.dispose()
-      }
-    } catch (e) {
-      console.error('Terminal init error:', e)
-      terminalInitialized.current = false
     }
-  }, [socket, machineId, t])
-
-  // Run command in PTY after session is ready
-  const runInTerminal = useCallback((command: string, pkgLabel: string) => {
-    setActivePackage(pkgLabel)
-    activePackageRef.current = pkgLabel
-    // Reset the prompt-detection buffer so the previous prompt doesn't immediately clear the badge
-    promptTailRef.current.value = ''
-    if (!sessionIdRef.current || !socket || socket.readyState !== WebSocket.OPEN) return
-    socket.send(JSON.stringify({
-      type: 'terminal_input',
-      machineId,
-      sessionId: sessionIdRef.current,
-      data: command + '\r',
-    }))
-    // Focus terminal so user can interact
-    xtermRef.current?.focus()
+    socket.addEventListener('message', onMessage)
+    return () => socket.removeEventListener('message', onMessage)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [socket, machineId])
 
   const triggerScan = useCallback(() => {
@@ -492,42 +301,25 @@ export default function SystemUpdateDialog({
     setTimeout(() => setScanToast(false), 8000)
   }, [socket, machineId])
 
-  const queuedCommandRef = useRef<{ command: string; label: string } | null>(null)
-
-  // When terminal becomes ready, run any queued command
+  // Also after a failure: some packages may have been installed
+  const ended = run !== null && result.state === 'finished'
   useEffect(() => {
-    if (terminalReady && queuedCommandRef.current) {
-      const { command, label } = queuedCommandRef.current
-      queuedCommandRef.current = null
-      runInTerminal(command, label)
-    }
-  }, [terminalReady, runInTerminal])
+    if (ended) triggerScan()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ended, run?.commandId])
 
-  const triggerUpdate = (command: string, label: string) => {
-    setAuthLabel(label)
-    setPendingCommand(command)
-    // Store label for after spawn
-    queuedCommandRef.current = { command, label }
-    setShowAuth(true)
+  const startUpdate = (request: UpdateRequest) => {
+    setAsking(null)
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      alert(tCommand('disconnected'))
+      return
+    }
+    const commandId = newRequestId('pkg')
+    setRun({ ...request, commandId })
+    socket.send(JSON.stringify({ type: 'update_packages', machineId, commandId, packages: request.packages }))
   }
 
-  const onAuthConfirm = () => {
-    setShowAuth(false)
-    if (!pendingCommand) return
-    const command = pendingCommand
-    const label = authLabel
-    setPendingCommand(null)
-
-    if (!terminalStarted) {
-      // Init terminal first; command will run via queuedCommandRef after ready
-      queuedCommandRef.current = { command, label }
-      initTerminal()
-    } else if (terminalReady) {
-      queuedCommandRef.current = null
-      runInTerminal(command, label)
-    }
-    // else: terminal started but not yet ready → queuedCommandRef already set above
-  }
+  const updateAll = () => setAsking({ packages: 'all', label: t('updateAllLabel', { count: packages.length }) })
 
   const filteredPackages = packages.filter(pkg =>
     !searchQuery ||
@@ -540,6 +332,16 @@ export default function SystemUpdateDialog({
 
   if (!mounted) return null
 
+  const succeeded = result.state === 'finished' && result.exitCode === 0 && !result.reason
+  const statusColor = busy ? 'text-cyan-300' : succeeded ? 'text-emerald-300' : 'text-rose-300'
+  const statusText =
+    result.errorCode ? tError(translated(ERROR_CODES, result.errorCode, 'unknown'))
+    : result.state === 'cancelling' ? tCommand('cancelling')
+    : result.state === 'running' ? tCommand('running')
+    : succeeded ? tCommand('success')
+    : result.reason && REASONS.has(result.reason) ? tCommand(`reason.${result.reason}`)
+    : tCommand('failed', { code: result.exitCode ?? '?' })
+
   const content = (
     <div
       className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5"
@@ -547,15 +349,11 @@ export default function SystemUpdateDialog({
     >
       <div className="relative rounded-xl border border-slate-700/80 bg-[#0d141b] shadow-2xl w-full max-w-[1400px] h-[90vh] flex flex-col overflow-hidden">
         {/* Password overlay */}
-        {showAuth && (
+        {asking && (
           <PasswordPrompt
-            label={authLabel}
-            onConfirm={onAuthConfirm}
-            onCancel={() => {
-              setShowAuth(false)
-              setPendingCommand(null)
-              queuedCommandRef.current = null
-            }}
+            label={asking.label}
+            onConfirm={() => startUpdate(asking)}
+            onCancel={() => setAsking(null)}
           />
         )}
 
@@ -588,11 +386,9 @@ export default function SystemUpdateDialog({
           <div className="flex items-center gap-2">
             {packages.length > 0 && (
               <button
-                onClick={() => triggerUpdate(
-                  buildUpdateAllCommand(packages),
-                  t('updateAllLabel', { count: packages.length })
-                )}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-600 text-white text-sm font-medium hover:bg-emerald-500 transition-all border border-emerald-500/50"
+                onClick={updateAll}
+                disabled={busy}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-600 text-white text-sm font-medium hover:bg-emerald-500 transition-all border border-emerald-500/50 disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <Download className="h-4 w-4" />
                 {t('updateAllBtn', { count: packages.length })}
@@ -644,6 +440,11 @@ export default function SystemUpdateDialog({
                   <Loader2 className="h-5 w-5 animate-spin mr-2" />
                   <span className="text-sm">{t('loading')}</span>
                 </div>
+              ) : loadFailed ? (
+                <div className="flex items-center justify-center h-32 gap-2 text-rose-300 text-sm">
+                  <AlertTriangle className="h-4 w-4" />
+                  {t('loadFailed')}
+                </div>
               ) : filteredPackages.length === 0 ? (
                 <div className="flex flex-col items-center justify-center h-32 gap-2 text-slate-500">
                   <CheckCircle2 className="h-8 w-8 text-emerald-500/50" />
@@ -657,7 +458,7 @@ export default function SystemUpdateDialog({
                     key={pkg.id}
                     className={cn(
                       'rounded-lg border p-3 transition-colors',
-                      activePackage === pkg.name
+                      isUpdating(pkg.id)
                         ? 'border-emerald-500/50 bg-emerald-950/20'
                         : 'border-slate-800 bg-[#0c121a]/80 hover:border-slate-700'
                     )}
@@ -674,19 +475,16 @@ export default function SystemUpdateDialog({
                         </div>
                       </div>
                       <button
-                        onClick={() => triggerUpdate(
-                          buildUpdateCommand(pkg),
-                          pkg.name
-                        )}
-                        disabled={activePackage === pkg.name}
+                        onClick={() => setAsking({ packages: [pkg.id], label: pkg.name })}
+                        disabled={busy}
                         className={cn(
                           'flex-shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all border',
-                          activePackage === pkg.name
+                          isUpdating(pkg.id)
                             ? 'bg-emerald-800/50 border-emerald-600/50 text-emerald-300 cursor-default'
-                            : 'bg-emerald-700/20 border-emerald-600/40 text-emerald-300 hover:bg-emerald-600/30 hover:border-emerald-500/60'
+                            : 'bg-emerald-700/20 border-emerald-600/40 text-emerald-300 hover:bg-emerald-600/30 hover:border-emerald-500/60 disabled:opacity-50 disabled:cursor-not-allowed'
                         )}
                       >
-                        {activePackage === pkg.name ? (
+                        {isUpdating(pkg.id) ? (
                           <Loader2 className="h-3 w-3 animate-spin" />
                         ) : (
                           <Download className="h-3 w-3" />
@@ -735,77 +533,55 @@ export default function SystemUpdateDialog({
             </div>
           </div>
 
-          {/* ── Right panel: Terminal ─────────────────────────────────── */}
+          {/* ── Right panel: Output ───────────────────────────────────── */}
           <div className="flex-1 flex flex-col min-h-0 bg-[#0a1018]">
-            {/* Terminal header */}
-            <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-800 flex-shrink-0 bg-[#0d141b]">
-              <div className="flex items-center gap-2">
-                <TerminalIcon className="h-4 w-4 text-emerald-400" />
-                <span className="text-sm font-medium text-slate-300">{t('terminalTitle')}</span>
-                {terminalReady && (
-                  <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400">
-                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                    {t('terminalConnected')}
-                  </span>
-                )}
-                {terminalStarted && !terminalReady && (
-                  <span className="inline-flex items-center gap-1 text-[11px] text-amber-400">
-                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                    {t('terminalConnecting')}
-                  </span>
-                )}
+            <div className="flex items-center justify-between gap-3 px-4 py-2.5 border-b border-slate-800 flex-shrink-0 bg-[#0d141b]">
+              <div className="flex items-center gap-2 min-w-0">
+                <TerminalIcon className="h-4 w-4 text-emerald-400 flex-shrink-0" />
+                <span className="text-sm font-medium text-slate-300 truncate">{run ? run.label : t('outputTitle')}</span>
               </div>
-              {activePackage && (
-                <div className="flex items-center gap-1.5 text-xs text-emerald-300 bg-emerald-900/30 border border-emerald-600/30 px-2 py-1 rounded-full">
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                  {activePackage === 'all' ? t('terminalActiveAll') : activePackage}
+              {run && (
+                <div className="flex items-center gap-2 flex-shrink-0" aria-live="polite">
+                  <span className={cn('inline-flex items-center gap-1.5 text-xs font-medium', statusColor)}>
+                    {busy
+                      ? <Loader2 className="h-3 w-3 animate-spin" />
+                      : succeeded ? <CheckCircle2 className="h-3 w-3" /> : <AlertTriangle className="h-3 w-3" />}
+                    {statusText}
+                  </span>
+                  {result.state === 'running' && (
+                    <button
+                      onClick={result.cancel}
+                      className="px-2.5 py-1 rounded-lg border border-rose-600/50 text-xs text-rose-200 hover:bg-rose-900/30 transition-colors"
+                    >
+                      {tCommand('cancel')}
+                    </button>
+                  )}
                 </div>
               )}
             </div>
 
-            {/* Terminal area */}
             <div className="flex-1 min-h-0 relative">
-              {!terminalStarted ? (
-                <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 text-slate-600 bg-[#0a1018]">
+              {run ? (
+                <CommandOutput result={result} className="absolute inset-0" />
+              ) : (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 text-slate-600">
                   <div className="h-16 w-16 rounded-2xl bg-slate-800/50 border border-slate-700/50 flex items-center justify-center">
                     <TerminalIcon className="h-8 w-8 text-slate-500" />
                   </div>
-                  <div className="text-center">
-                    <p className="text-sm text-slate-400 font-medium">{t('terminalPlaceholderTitle')}</p>
-                    <p className="text-xs text-slate-600 mt-1">
-                      {t('terminalPlaceholderHint')}
-                    </p>
+                  <div className="text-center px-6">
+                    <p className="text-sm text-slate-400 font-medium">{t('placeholderTitle')}</p>
+                    <p className="text-xs text-slate-500 mt-1">{t('placeholderHint')}</p>
                   </div>
-                  {packages.length > 0 && (
-                    <button
-                      onClick={() => triggerUpdate(
-                        buildUpdateAllCommand(packages),
-                        t('terminalActiveAll')
-                      )}
-                      className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-700/20 border border-emerald-600/40 text-emerald-300 text-sm hover:bg-emerald-600/30 transition-all"
-                    >
-                      <Download className="h-4 w-4" />
-                      {t('terminalUpdateAllBtn', { count: packages.length })}
-                    </button>
-                  )}
                 </div>
-              ) : null}
-              <div
-                ref={terminalContainerRef}
-                className="absolute inset-0 p-2"
-                style={{ display: terminalStarted ? 'block' : 'none' }}
-              />
+              )}
             </div>
 
-            {/* Terminal hint */}
-            {terminalReady && (
-              <div className="px-4 py-2 border-t border-slate-800 flex-shrink-0 bg-[#0d141b]">
-                <div className="flex items-center gap-2 text-[11px] text-slate-600">
-                  <AlertTriangle className="h-3 w-3 text-amber-600/60" />
-                  <span>{t('terminalInteractive')}</span>
-                </div>
+            <div className="px-4 py-2 border-t border-slate-800 flex-shrink-0 bg-[#0d141b]">
+              <div className="flex items-center gap-2 text-[11px] text-slate-500">
+                <Info className="h-3 w-3" />
+                <span>{!run || busy ? t('unattended') : ended ? t('scanAfterUpdate') : ''}</span>
               </div>
-            )}
+            </div>
           </div>
         </div>
       </div>

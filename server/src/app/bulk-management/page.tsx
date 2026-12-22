@@ -23,6 +23,7 @@ interface JobStrategy {
   batchSize?: number
   waitSeconds?: number
   stopOnFailurePercent?: number
+  timeoutSeconds?: number
 }
 
 interface JobSummary {
@@ -65,6 +66,7 @@ type BulkFormState = {
   batchSize: number
   waitSeconds: number
   stopOnFailurePercent: number
+  timeoutMinutes: number
 }
 
 const DEFAULT_BULK_FORM: BulkFormState = {
@@ -73,7 +75,8 @@ const DEFAULT_BULK_FORM: BulkFormState = {
   concurrency: 20,
   batchSize: 2,
   waitSeconds: 60,
-  stopOnFailurePercent: 50
+  stopOnFailurePercent: 50,
+  timeoutMinutes: 10
 }
 
 export default function BulkManagementPage() {
@@ -128,7 +131,11 @@ export default function BulkManagementPage() {
       stopOnFailurePercent:
         typeof strategy.stopOnFailurePercent === 'number'
           ? strategy.stopOnFailurePercent
-          : DEFAULT_BULK_FORM.stopOnFailurePercent
+          : DEFAULT_BULK_FORM.stopOnFailurePercent,
+      timeoutMinutes:
+        typeof strategy.timeoutSeconds === 'number'
+          ? Math.ceil(strategy.timeoutSeconds / 60)
+          : DEFAULT_BULK_FORM.timeoutMinutes
     })
   }, [])
 
@@ -366,7 +373,8 @@ export default function BulkManagementPage() {
             concurrency: bulkForm.concurrency,
             batchSize: bulkForm.batchSize,
             waitSeconds: bulkForm.waitSeconds,
-            stopOnFailurePercent: bulkForm.stopOnFailurePercent
+            stopOnFailurePercent: bulkForm.stopOnFailurePercent,
+            timeoutSeconds: bulkForm.timeoutMinutes * 60
           },
           dryRun: true
         })
@@ -404,7 +412,8 @@ export default function BulkManagementPage() {
             concurrency: bulkForm.concurrency,
             batchSize: bulkForm.batchSize,
             waitSeconds: bulkForm.waitSeconds,
-            stopOnFailurePercent: bulkForm.stopOnFailurePercent
+            stopOnFailurePercent: bulkForm.stopOnFailurePercent,
+            timeoutSeconds: bulkForm.timeoutMinutes * 60
           }
         })
       })
@@ -760,6 +769,18 @@ export default function BulkManagementPage() {
                             onChange={(e) => setBulkForm((prev) => ({ ...prev, concurrency: Number(e.target.value) }))}
                             className="w-full rounded-lg border border-slate-700 bg-[#0a0f16] px-4 py-2.5 text-sm text-slate-100 focus:outline-none focus:ring-1 focus:ring-slate-500 focus:border-slate-500 transition-all"
                           />
+                        </div>
+                        <div>
+                          <label className="text-xs text-slate-400 mb-1.5 block">{t('form.timeoutLabel')}</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={360}
+                            value={bulkForm.timeoutMinutes}
+                            onChange={(e) => setBulkForm((prev) => ({ ...prev, timeoutMinutes: Number(e.target.value) }))}
+                            className="w-full rounded-lg border border-slate-700 bg-[#0a0f16] px-4 py-2.5 text-sm text-slate-100 focus:outline-none focus:ring-1 focus:ring-slate-500 focus:border-slate-500 transition-all"
+                          />
+                          <p className="text-xs text-slate-500 mt-1">{t('form.timeoutHint')}</p>
                         </div>
                         {bulkForm.mode === 'rolling' && (
                           <>

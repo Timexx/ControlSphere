@@ -57,7 +57,8 @@ import CommandLogDialog from '@/components/CommandLogDialog'
 import AppShell from '@/components/AppShell'
 import AddAgentModal from '@/components/AddAgentModal'
 import CriticalCommandDialog from '@/components/CriticalCommandDialog'
-import { isCriticalCommand } from '@/lib/critical-commands'
+import { criticalReason, isCriticalCommand } from '@/lib/critical-commands'
+import { newRequestId } from '@/lib/request-id'
 import TerminalAuthDialog from '@/components/TerminalAuthDialog'
 import SystemUpdateDialog from '@/components/SystemUpdateDialog'
 import {
@@ -130,6 +131,16 @@ interface Machine {
   }>
 }
 
+/** A reboot is over when the machine registers again, not at the next heartbeat. */
+const REBOOT_LIMIT_MS = 5 * 60_000
+const RECONNECT_DELAYS_MS = [1000, 2000, 5000, 10_000]
+
+interface RunningCommand {
+  command: string
+  commandId: string
+  kind: 'command' | 'agentUpdate'
+}
+
 type RangeKey = '24h' | '7d' | '30d' | '90d'
 
 const RANGE_TO_HOURS: Record<RangeKey, number> = {
@@ -178,6 +189,7 @@ export default function MachinePage() {
   const router = useRouter()
   const t = useTranslations('machine')
   const tShared = useTranslations('shared')
+  const tRemote = useTranslations('remote')
   const locale = useLocale()
   const localeCode = locale === 'de' ? 'de-DE' : 'en-US'
   const dateLocale = locale === 'de' ? de : enUS
@@ -186,17 +198,14 @@ export default function MachinePage() {
   const [socket, setSocket] = useState<WebSocket | null>(null)
   const [showTerminal, setShowTerminal] = useState(false)
   const [pendingTerminalAuth, setPendingTerminalAuth] = useState(false)
-  const [executing, setExecuting] = useState<string | null>(null)
+  const [executing, setExecuting] = useState<RunningCommand | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
-  const [commandLogDialog, setCommandLogDialog] = useState<{
-    command: string
-    commandId: string
-  } | null>(null)
-  const [rebooting, setRebooting] = useState(false)
-  const [lastSeenBeforeReboot, setLastSeenBeforeReboot] = useState<string | null>(null)
-  const rebootingRef = useRef(false)
   const executingRef = useRef<string | null>(null)
+  const [commandLogDialog, setCommandLogDialog] = useState<RunningCommand | null>(null)
+  const [reboot, setReboot] = useState<{ commandId: string; overdue: boolean } | null>(null)
+  const rebooting = reboot !== null
+  const rebootId = reboot?.commandId
   const [pendingCriticalCommand, setPendingCriticalCommand] = useState<string | null>(null)
   const [securitySummary, setSecuritySummary] = useState<{
     openEvents: number
@@ -246,14 +255,13 @@ export default function MachinePage() {
   }, [])
   const [showUpdateDialog, setShowUpdateDialog] = useState(false)
   
-  // Sync ref with state
   useEffect(() => {
-    rebootingRef.current = rebooting
-  }, [rebooting])
-  
-  useEffect(() => {
-    executingRef.current = executing
-  }, [executing])
+    if (!rebootId) return
+    const timer = setTimeout(() => {
+      setReboot((current) => current && { ...current, overdue: true })
+    }, REBOOT_LIMIT_MS)
+    return () => clearTimeout(timer)
+  }, [rebootId])
 
   useEffect(() => {
     if (!machine || notesDirty) return
@@ -263,145 +271,82 @@ export default function MachinePage() {
   useEffect(() => {
     fetchMachine()
 
-    // Connect to WebSocket with slight delay to avoid React strict mode double mount issues
-    let newSocket: WebSocket | null = null
-    let reconnectTimer: NodeJS.Timeout | null = null
-    let isMounted = true
-    
-    const connectWebSocket = async () => {
+    let current: WebSocket | null = null
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let attempt = 0
+    let active = true
+
+    const handleMessage = (event: MessageEvent) => {
+      let data: any
       try {
-        const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-        const wsHost = window.location.host
-        newSocket = new WebSocket(`${wsProtocol}//${wsHost}/ws/web`)
-      } catch (error) {
-        console.error('❌ Error connecting WebSocket:', error)
+        data = JSON.parse(event.data)
+      } catch {
         return
       }
 
-      const handleOpen = () => {
-        if (!isMounted) return
-        console.log('✅ Connected to WebSocket')
-        
-        // If we were waiting for a reboot, check machine status immediately
-        if (isMounted && rebootingRef.current) {
-          console.log('🔍 Checking machine status after WebSocket reconnect during reboot')
-          fetch(`/api/machines/${params.id}`)
-            .then(res => res.json())
-            .then(data => {
-              if (data.machine?.status === 'online') {
-                console.log('✅ Machine is online - ending reboot state')
-                setRebooting(false)
-                setLastSeenBeforeReboot(null)
-                setMachine(data.machine)
-              }
-            })
-            .catch(err => console.error('Failed to check machine status:', err))
+      // Only the own command ends the own display
+      if (data.type === 'command_completed' || (data.type === 'error' && data.requestType !== 'cancel_command')) {
+        if (!data.commandId) return
+        const failed = data.type === 'error' || data.exitCode !== 0
+        setReboot((r) => (r?.commandId === data.commandId && failed ? null : r))
+        if (executingRef.current === data.commandId) {
+          executingRef.current = null
+          setExecuting(null)
+          void fetchMachine()
         }
+        return
       }
-      newSocket.onopen = handleOpen
 
-      const handleMessage = (event: MessageEvent) => {
-        if (!isMounted) return
-        try {
-          const data = JSON.parse(event.data)
-          
-          if (data.type === 'machine_status_changed' && data.machineId === params.id) {
-            console.log('📡 Status changed:', data.status, 'Rebooting:', rebootingRef.current)
-            setMachine((prev) => prev ? { ...prev, status: data.status } : null)
-            
-            // If machine comes back online after reboot, end rebooting state
-            if (data.status === 'online' && rebootingRef.current) {
-              console.log('✅ Machine back online after reboot')
-              setRebooting(false)
-              setLastSeenBeforeReboot(null)
-            }
-            
-            // If machine comes online after agent update, end executing state
-            // Agent updates finish via command_completed (the agent confirms after re-registering)
-            if (data.status === 'online' && executingRef.current && executingRef.current.includes('install-agent.sh')) {
-              console.log('✅ Agent reconnected after update - ending executing state')
-              setExecuting(null)
-            }
-          }
+      if (data.machineId !== params.id) return
 
-          if (data.type === 'machine_heartbeat' && data.machineId === params.id) {
-            setMachine((prev) => {
-              if (!prev) return null
-              const lastSeen = data.timestamp || new Date().toISOString()
-              return {
-                ...prev,
-                status: 'online',
-                lastSeen
-              }
-            })
-
-            if (rebootingRef.current) {
-              setRebooting(false)
-              setLastSeenBeforeReboot(null)
-            }
-          }
-          
-          if (data.type === 'machine_metrics' && data.machineId === params.id) {
-            // Check if this is first metrics after reboot - end rebooting state
-            if (rebootingRef.current) {
-              console.log('✅ Received metrics after reboot - machine is back')
-              setRebooting(false)
-              setLastSeenBeforeReboot(null)
-            }
-            
-            setMachine((prev) => {
-              if (!prev) return null
-              return {
-                ...prev,
-                metrics: [
-                  {
-                    id: Date.now().toString(),
-                    ...data.metrics,
-                    timestamp: new Date().toISOString(),
-                  },
-                  ...prev.metrics,
-                ].slice(0, 50),
-              }
-            })
-          }
-          
-          if (data.type === 'command_completed') {
-            setExecuting(null)
-            fetchMachine()
-          }
-        } catch (error) {
-          console.error('WebSocket message error:', error)
+      if (data.type === 'machine_status_changed') {
+        setMachine((prev) => prev ? { ...prev, status: data.status } : null)
+        if (data.status === 'online') {
+          setReboot(null)
+          void fetchMachine()
         }
+      } else if (data.type === 'machine_heartbeat') {
+        setMachine((prev) => prev && { ...prev, status: 'online', lastSeen: data.timestamp || new Date().toISOString() })
+      } else if (data.type === 'machine_metrics') {
+        setMachine((prev) => prev && {
+          ...prev,
+          metrics: [
+            { id: Date.now().toString(), ...data.metrics, timestamp: new Date().toISOString() },
+            ...prev.metrics,
+          ].slice(0, 50),
+        })
       }
-      newSocket.onmessage = handleMessage
-
-      const handleError = (error: Event) => {
-        if (!isMounted) return
-        console.error('❌ WebSocket error:', error)
-      }
-      newSocket.onerror = handleError
-
-      const handleClose = () => {
-        if (!isMounted) return
-        console.log('🔌 WebSocket closed')
-      }
-      newSocket.onclose = handleClose
-
-      setSocket(newSocket)
     }
 
-    // Connect after a small delay to handle React strict mode
-    reconnectTimer = setTimeout(() => connectWebSocket(), 100)
+    const connect = () => {
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+      const ws = new WebSocket(`${protocol}//${window.location.host}/ws/web`)
+      current = ws
+      ws.onopen = () => {
+        // Events were missed in the meantime
+        if (attempt > 0) void fetchMachine()
+        attempt = 0
+      }
+      ws.onmessage = handleMessage
+      ws.onclose = () => {
+        if (!active) return
+        timer = setTimeout(connect, RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)])
+        attempt += 1
+      }
+      setSocket(ws)
+    }
+
+    // Small delay: strict mode mounts twice in development
+    timer = setTimeout(connect, 100)
 
     return () => {
-      isMounted = false
-      if (reconnectTimer) clearTimeout(reconnectTimer)
-      if (newSocket) {
-        newSocket.onopen = null
-        newSocket.onmessage = null
-        newSocket.onerror = null
-        newSocket.onclose = null
-        newSocket.close()
+      active = false
+      clearTimeout(timer)
+      if (current) {
+        current.onopen = null
+        current.onmessage = null
+        current.onclose = null
+        current.close()
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -505,52 +450,35 @@ export default function MachinePage() {
     }
   }
 
+  const showRun = (run: RunningCommand) => {
+    executingRef.current = run.commandId
+    setExecuting(run)
+    setCommandLogDialog(run)
+  }
+
   const executeCommand = (command: string) => {
-    if (!socket || !machine || socket.readyState !== WebSocket.OPEN) return
-    
-    const commandId = Math.random().toString(36).substring(7)
-    setExecuting(command)
-    
-    // Check if this is a reboot/shutdown command
-    const cmd = command.toLowerCase().trim()
-    const isRebootCommand = cmd === 'reboot' || 
-                           cmd === 'shutdown' || 
-                           cmd.startsWith('reboot ') || 
-                           cmd.startsWith('shutdown ') ||
-                           cmd.includes('systemctl reboot') ||
-                           cmd.includes('systemctl poweroff') ||
-                           cmd.includes('init 6') ||
-                           // Windows reboot/shutdown commands
-                           cmd.includes('shutdown /r') ||
-                           cmd.includes('shutdown /s') ||
-                           cmd.includes('restart-computer') ||
-                           cmd.includes('stop-computer')
-    
-    if (isRebootCommand) {
-      setRebooting(true)
-      setLastSeenBeforeReboot(machine.lastSeen)
+    if (!machine) return
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      alert(tRemote('terminal.serverGone'))
+      return
     }
-    
-    // Show log dialog
-    setCommandLogDialog({ command, commandId })
-    
-    // Send command to agent
-    socket.send(JSON.stringify({
-      type: 'execute_command',
-      machineId: machine.id,
-      command,
-      commandId,
-    }))
+    const run: RunningCommand = { command, commandId: newRequestId('cmd'), kind: 'command' }
+    showRun(run)
+    if (criticalReason(command) === 'power') setReboot({ commandId: run.commandId, overdue: false })
+    socket.send(JSON.stringify({ type: 'execute_command', machineId: machine.id, command, commandId: run.commandId }))
   }
 
   const updateAgent = () => {
-    if (!machine || !socket || socket.readyState !== WebSocket.OPEN) return
+    if (!machine) return
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      alert(tRemote('terminal.serverGone'))
+      return
+    }
     // The server picks version, checksum and download location from its agent
     // manifest and signs the request; the browser only names the machine.
-    const commandId = `upd-${Math.random().toString(36).slice(2, 12)}`
-    setExecuting('Agent Update')
-    setCommandLogDialog({ command: 'Agent Update', commandId })
-    socket.send(JSON.stringify({ type: 'update_agent', machineId: machine.id, commandId }))
+    const run: RunningCommand = { command: 'Agent Update', commandId: newRequestId('upd'), kind: 'agentUpdate' }
+    showRun(run)
+    socket.send(JSON.stringify({ type: 'update_agent', machineId: machine.id, commandId: run.commandId }))
   }
 
   const deleteMachine = async () => {
@@ -775,12 +703,18 @@ export default function MachinePage() {
               <div className="text-center space-y-2">
                 <h3 className="text-lg font-semibold text-white">{t('rebooting.title')}</h3>
                 <p className="text-sm text-slate-300">
-                  {t('rebooting.subtitle')}
+                  {reboot.overdue ? t('rebooting.overdue') : isOnline ? t('rebooting.goingDown') : t('rebooting.subtitle')}
                 </p>
               </div>
               <div className="w-full h-2 rounded-full bg-slate-900 overflow-hidden">
                 <div className="h-full bg-cyan-500/70 animate-[pulse_2s_ease-in-out_infinite]" />
               </div>
+              <button
+                onClick={() => setReboot(null)}
+                className="px-4 py-2 rounded-lg border border-slate-700 text-sm text-slate-200 hover:bg-slate-800 transition-colors"
+              >
+                {t('rebooting.close')}
+              </button>
             </div>
           </div>
         </div>
@@ -1125,7 +1059,7 @@ export default function MachinePage() {
                 <div className="mt-4 p-3 rounded-lg border border-amber-400/40 bg-amber-600/10 text-amber-100">
                   <div className="flex items-center space-x-2">
                     <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-amber-300"></div>
-                    <span className="text-sm">{t('actions.executing', { command: executing })}</span>
+                    <span className="text-sm">{t('actions.executing', { command: executing.command })}</span>
                   </div>
                 </div>
               )}
@@ -1759,6 +1693,10 @@ export default function MachinePage() {
             machineId={machine.id}
             socket={socket}
             onClose={() => setShowTerminal(false)}
+            onAuthRequired={() => {
+              setShowTerminal(false)
+              setPendingTerminalAuth(true)
+            }}
           />
         )}
 
@@ -1819,12 +1757,10 @@ export default function MachinePage() {
           <CommandLogDialog
             command={commandLogDialog.command}
             commandId={commandLogDialog.commandId}
+            kind={commandLogDialog.kind}
             machineId={machine.id}
             socket={socket}
-            onClose={() => {
-              setCommandLogDialog(null)
-              setExecuting(null)
-            }}
+            onClose={() => setCommandLogDialog(null)}
           />
         )}
 

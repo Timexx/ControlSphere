@@ -60,4 +60,4 @@ pre,
 }
 
 /* XTerm.js styles */
-@import 'xterm/css/xterm.css';
+@import '@xterm/xterm/css/xterm.css';
