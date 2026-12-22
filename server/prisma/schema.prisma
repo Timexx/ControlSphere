@@ -272,6 +272,7 @@ model VMPackage {
   @@unique([machineId, name, arch])
   @@index([machineId, status])
   @@index([machineId, lastSeen])
+  @@index([scanId])
 }
 
 model PackageScan {

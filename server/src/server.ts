@@ -13,6 +13,7 @@ import { WebClientConnectionManager } from './connection/WebClientConnectionMana
 import { SecureRemoteTerminalService } from './domain/services/SecureRemoteTerminalService'
 import { orchestrator } from './lib/orchestrator'
 import { SecretEncryptionService } from './infrastructure/crypto/SecretEncryptionService'
+import { DataRetention } from './services/data-retention'
 import { setVulnerabilityService, VulnerabilityService } from './services/vulnerability-service'
 import { stateCache } from './lib/state-cache'
 import { updateChecker } from './lib/update-checker'
@@ -64,6 +65,9 @@ async function bootstrap(): Promise<void> {
   setTimeout(() => {
     vulnerabilities.start().catch((error) => logger.error('VulnerabilityServiceFailed', { error: (error as Error).message }))
   }, 30_000)
+
+  const retention = new DataRetention(prisma)
+  retention.start()
 
   // Start periodic update checker (checks GitHub every 6h, first check after 30s)
   updateChecker.startPeriodicCheck()
@@ -159,6 +163,7 @@ async function bootstrap(): Promise<void> {
     // Stop background services
     updateChecker.stopPeriodicCheck()
     vulnerabilities.stop()
+    retention.stop()
     notificationService.shutdown()
 
     // Close all WebSocket connections gracefully
