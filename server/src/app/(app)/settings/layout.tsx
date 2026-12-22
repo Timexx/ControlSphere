@@ -1,62 +1,59 @@
 'use client'
 
-import { usePathname } from 'next/navigation'
+import { useEffect, useRef, type ReactNode } from 'react'
 import Link from 'next/link'
-import { Settings, Download, Users, FileText, Bell } from 'lucide-react'
+import { usePathname } from 'next/navigation'
 import { useTranslations } from 'next-intl'
 import { cn } from '@/lib/utils'
 
-const tabs = [
-  { href: '/settings',               icon: Settings,  labelKey: 'tabs.general'        as const },
-  { href: '/settings/users',         icon: Users,     labelKey: 'tabs.users'           as const },
-  { href: '/settings/notifications', icon: Bell,      labelKey: 'tabs.notifications'   as const },
-  { href: '/settings/logs',          icon: FileText,  labelKey: 'tabs.logs'            as const },
-  { href: '/settings/update',        icon: Download,  labelKey: 'tabs.update'          as const },
-]
+const AREAS = [
+  { key: 'general', href: '/settings' },
+  { key: 'people', href: '/settings/users' },
+  { key: 'notifications', href: '/settings/notifications' },
+  { key: 'logs', href: '/settings/logs' },
+  { key: 'update', href: '/settings/update' },
+] as const
 
-export default function SettingsLayout({ children }: { children: React.ReactNode }) {
-  const t = useTranslations('settings')
+export default function SettingsLayout({ children }: { children: ReactNode }) {
+  const t = useTranslations('settings.nav')
   const pathname = usePathname()
+  const bar = useRef<HTMLElement>(null)
+
+  // On phones the current area may be outside. scrollIntoView would also move the page.
+  useEffect(() => {
+    const current = bar.current?.querySelector<HTMLElement>('[aria-current]')
+    if (bar.current && current) {
+      bar.current.scrollLeft = current.offsetLeft - bar.current.offsetLeft - (bar.current.clientWidth - current.offsetWidth) / 2
+    }
+  }, [pathname])
 
   return (
-    <div className="space-y-6 max-w-5xl">
-      {/* Page Header */}
-      <div>
-        <p className="text-xs uppercase tracking-[0.24em] text-cyan-200/70 font-mono mb-1">
-          {t('eyebrow')}
-        </p>
-        <h2 className="text-2xl font-semibold text-white">{t('title')}</h2>
-        <p className="text-sm text-slate-400 mt-1">{t('subtitle')}</p>
-      </div>
-
-      {/* Horizontal Tab Bar */}
-      <div className="flex gap-1 border-b border-slate-800">
-        {tabs.map((tab) => {
-          const active = tab.href === '/settings'
-            ? pathname === '/settings'
-            : pathname.startsWith(tab.href)
+    <>
+      <nav
+        ref={bar}
+        aria-label={t('label')}
+        className="-mx-4 mt-3 flex gap-1 overflow-x-auto border-b border-edge px-1.5 [scrollbar-width:none] min-[600px]:mx-0 min-[600px]:px-0 [&::-webkit-scrollbar]:hidden"
+      >
+        {AREAS.map(({ key, href }) => {
+          const current = pathname === href
           return (
             <Link
-              key={tab.href}
-              href={tab.href}
+              key={key}
+              href={href}
+              aria-current={current ? 'page' : undefined}
               className={cn(
-                'flex items-center gap-2 px-4 py-2.5 text-sm font-medium border-b-2 -mb-px transition-colors whitespace-nowrap',
-                active
-                  ? 'border-cyan-400 text-cyan-300'
-                  : 'border-transparent text-slate-400 hover:text-white hover:border-slate-600'
+                'relative flex h-11 flex-none items-center whitespace-nowrap rounded-t-[10px] px-2.5 text-body transition-colors focus-visible:outline-offset-[-2px]',
+                current
+                  ? 'font-medium text-ink after:absolute after:inset-x-2.5 after:bottom-0 after:h-0.5 after:rounded-t-[2px] after:bg-ink'
+                  : 'text-mut hover:text-ink',
               )}
             >
-              <tab.icon className="h-4 w-4" />
-              {t(tab.labelKey)}
+              {t(key)}
             </Link>
           )
         })}
-      </div>
-
-      {/* Active Tab Content */}
-      <div>
-        {children}
-      </div>
-    </div>
+      </nav>
+      {children}
+    </>
   )
 }

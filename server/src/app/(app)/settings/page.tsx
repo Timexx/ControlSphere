@@ -1,201 +1,72 @@
 'use client'
 
-import { useEffect, useState, useCallback } from 'react'
-import { Settings, Server, Globe, CheckCircle2, AlertCircle, RefreshCw, Copy, Check } from 'lucide-react'
+import { useState } from 'react'
 import { useTranslations } from 'next-intl'
+import { Link2, Mail, MonitorUp, Server, type LucideIcon } from 'lucide-react'
+import ServerAddressCard from '@/components/settings/general/ServerAddressCard'
+import Card from '@/components/ui/Card'
+import ErrorState from '@/components/ui/ErrorState'
+import PageHeading from '@/components/ui/PageHeading'
+import Skeleton from '@/components/ui/Skeleton'
+import { useLoad } from '@/hooks/useLoad'
+
+const EFFECTS: Array<{ key: 'install' | 'agents' | 'existing' | 'mails'; icon: LucideIcon }> = [
+  { key: 'install', icon: MonitorUp },
+  { key: 'agents', icon: Link2 },
+  { key: 'existing', icon: Server },
+  { key: 'mails', icon: Mail },
+]
 
 export default function SettingsPage() {
-  const t = useTranslations('settings')
+  const t = useTranslations('settings.general')
+  const [version, setVersion] = useState(0)
+  const [saved, setSaved] = useState<string | null>(null)
+  const config = useLoad<{ serverUrl: string | null }>('/api/server-config', version)
+  const info = useLoad<{ url: string }>('/api/server-info', version)
 
-  const [currentUrl, setCurrentUrl] = useState<string | null>(null)
-  const [detectedUrl, setDetectedUrl] = useState<string | null>(null)
-  const [inputUrl, setInputUrl] = useState('')
-  const [loadingConfig, setLoadingConfig] = useState(true)
-  const [saving, setSaving] = useState(false)
-  const [saveSuccess, setSaveSuccess] = useState(false)
-  const [saveError, setSaveError] = useState<string | null>(null)
-  const [copied, setCopied] = useState(false)
-
-  const loadConfig = useCallback(async () => {
-    setLoadingConfig(true)
-    try {
-      const [configRes, infoRes] = await Promise.all([
-        fetch('/api/server-config', { cache: 'no-store' }),
-        fetch('/api/server-info', { cache: 'no-store' }),
-      ])
-      const config = await configRes.json()
-      const info = await infoRes.json()
-      setCurrentUrl(config.serverUrl ?? null)
-      setInputUrl(config.serverUrl ?? '')
-      setDetectedUrl(info.url ?? null)
-    } catch {
-      // non-fatal
-    } finally {
-      setLoadingConfig(false)
-    }
-  }, [])
-
-  useEffect(() => {
-    loadConfig()
-  }, [loadConfig])
-
-  const handleSave = async () => {
-    setSaving(true)
-    setSaveSuccess(false)
-    setSaveError(null)
-    try {
-      const res = await fetch('/api/server-config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ serverUrl: inputUrl.trim() }),
-      })
-      const data = await res.json()
-      if (!res.ok) {
-        setSaveError(data.error || t('serverUrl.errorGeneric'))
-      } else {
-        setCurrentUrl(data.serverUrl)
-        setSaveSuccess(true)
-        setTimeout(() => setSaveSuccess(false), 4000)
-      }
-    } catch {
-      setSaveError(t('serverUrl.errorGeneric'))
-    } finally {
-      setSaving(false)
-    }
+  if (!config.data) {
+    return (
+      <div className="mt-6">
+        {config.failed ? (
+          <ErrorState text={t('failed')} onRetry={config.retry} />
+        ) : (
+          <div role="status" aria-label={t('loading')} className="grid gap-3.5">
+            <Skeleton className="h-16" />
+            <Skeleton className="h-64" />
+          </div>
+        )}
+      </div>
+    )
   }
 
-  const handleCopy = async (text: string) => {
-    try {
-      if (navigator.clipboard) {
-        await navigator.clipboard.writeText(text)
-      } else {
-        const ta = document.createElement('textarea')
-        ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0'
-        document.body.appendChild(ta); ta.select(); document.execCommand('copy')
-        document.body.removeChild(ta)
-      }
-      setCopied(true)
-      setTimeout(() => setCopied(false), 2000)
-    } catch { /* ignore */ }
-  }
-
-  const isDirty = inputUrl.trim() !== (currentUrl ?? '')
+  const current = saved ?? config.data.serverUrl
 
   return (
-    <div className="max-w-3xl">
-      {/* ── Server URL Card ──────────────────────────────────────── */}
-      <div className="rounded-xl border border-slate-800 bg-[#0B1118]/70 shadow-[0_0_30px_rgba(0,243,255,0.06)] overflow-hidden">
-        {/* Card header */}
-        <div className="flex items-center gap-3 px-5 py-4 border-b border-slate-800">
-          <div className="h-8 w-8 rounded-lg border border-cyan-500/30 bg-cyan-500/10 flex items-center justify-center">
-            <Globe className="h-4 w-4 text-cyan-300" />
-          </div>
-          <div>
-            <p className="text-[11px] uppercase tracking-[0.22em] text-slate-400 font-mono">
-              {t('serverUrl.eyebrow')}
-            </p>
-            <h3 className="text-white font-semibold text-base leading-tight">
-              {t('serverUrl.title')}
-            </h3>
-          </div>
-        </div>
-
-        {/* Card body */}
-        <div className="px-5 py-5 space-y-5">
-          <p className="text-sm text-slate-400 leading-relaxed">
-            {t('serverUrl.description')}
-          </p>
-
-          {/* Currently active URL */}
-          {!loadingConfig && currentUrl && (
-            <div className="flex items-center gap-2 rounded-lg border border-slate-700/60 bg-slate-900/60 px-4 py-2.5">
-              <Server className="h-4 w-4 text-slate-400 shrink-0" />
-              <span className="text-sm font-mono text-slate-200 flex-1 truncate">{currentUrl}</span>
-              <button
-                onClick={() => handleCopy(currentUrl)}
-                className="text-slate-400 hover:text-white transition-colors"
-                title={t('serverUrl.copy')}
-              >
-                {copied
-                  ? <Check className="h-3.5 w-3.5 text-emerald-400" />
-                  : <Copy className="h-3.5 w-3.5" />}
-              </button>
-            </div>
-          )}
-
-          {/* Auto-detected fallback hint */}
-          {!loadingConfig && detectedUrl && detectedUrl !== currentUrl && (
-            <div className="flex items-start gap-3 rounded-lg border border-slate-700/40 bg-slate-800/40 px-4 py-3">
-              <RefreshCw className="h-4 w-4 text-slate-400 mt-0.5 shrink-0" />
-              <div className="flex-1 min-w-0">
-                <p className="text-xs text-slate-400 mb-1">{t('serverUrl.detected')}</p>
-                <p className="text-sm font-mono text-slate-200 truncate">{detectedUrl}</p>
-              </div>
-              <button
-                onClick={() => setInputUrl(detectedUrl)}
-                className="text-xs text-cyan-400 hover:text-cyan-200 transition-colors whitespace-nowrap"
-              >
-                {t('serverUrl.useDetected')}
-              </button>
-            </div>
-          )}
-
-          {/* Input row */}
-          <div className="space-y-1.5">
-            <label className="text-xs text-slate-400 font-medium">
-              {t('serverUrl.inputLabel')}
-            </label>
-            <div className="flex gap-2">
-              <input
-                type="url"
-                value={inputUrl}
-                onChange={(e) => {
-                  setInputUrl(e.target.value)
-                  setSaveError(null)
-                  setSaveSuccess(false)
-                }}
-                placeholder="http://192.168.10.10:3000"
-                className="flex-1 rounded-lg border border-slate-700 bg-[#070b11] px-3 py-2 text-sm font-mono text-slate-200 placeholder-slate-600 focus:border-cyan-500/60 focus:outline-none focus:ring-1 focus:ring-cyan-500/30 transition-colors"
-              />
-              <button
-                onClick={handleSave}
-                disabled={saving || !isDirty || !inputUrl.trim()}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-cyan-600 text-white text-sm font-medium hover:bg-cyan-500 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-              >
-                {saving
-                  ? <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                  : <Settings className="h-3.5 w-3.5" />}
-                {saving ? t('serverUrl.saving') : t('serverUrl.save')}
-              </button>
-            </div>
-
-            {saveSuccess && (
-              <div className="flex items-center gap-2 text-emerald-400 text-xs mt-1">
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                {t('serverUrl.saveSuccess')}
-              </div>
-            )}
-            {saveError && (
-              <div className="flex items-center gap-2 text-rose-400 text-xs mt-1">
-                <AlertCircle className="h-3.5 w-3.5" />
-                {saveError}
-              </div>
-            )}
-          </div>
-
-          {/* Impact notice */}
-          <div className="rounded-lg border border-amber-500/20 bg-amber-500/5 px-4 py-3">
-            <p className="text-xs text-amber-300/80 font-medium mb-1.5">
-              {t('serverUrl.impactTitle')}
-            </p>
-            <ul className="text-xs text-slate-400 space-y-1 list-disc list-inside">
-              <li>{t('serverUrl.impactAgent')}</li>
-              <li>{t('serverUrl.impactWs')}</li>
-              <li>{t('serverUrl.impactInstall')}</li>
-            </ul>
-          </div>
-        </div>
+    <>
+      <PageHeading
+        title={t(current ? 'heading.set' : 'heading.unset')}
+        detail={t(current ? 'heading.setDetail' : 'heading.unsetDetail')}
+      />
+      <div className="grid items-start gap-3.5 page-lg:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)]">
+        <ServerAddressCard
+          current={current}
+          detected={info.failed ? null : info.data?.url ?? null}
+          onSaved={(address) => {
+            setSaved(address)
+            setVersion((value) => value + 1)
+          }}
+        />
+        <Card title={t('effects.title')}>
+          <ul className="grid gap-[9px] text-[14.5px]">
+            {EFFECTS.map(({ key, icon: Icon }) => (
+              <li key={key} className="flex gap-2.5">
+                <Icon size={18} aria-hidden className="mt-0.5 flex-none text-mut" />
+                <span className="min-w-0">{t(`effects.${key}`)}</span>
+              </li>
+            ))}
+          </ul>
+        </Card>
       </div>
-    </div>
+    </>
   )
 }
