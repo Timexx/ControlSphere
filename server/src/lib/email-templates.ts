@@ -61,6 +61,13 @@ interface EmailStrings {
   rowSeverity: string
   viewDashboard: string
   viewDetails: string
+  rowCount: string
+  textHeading: string
+  textView: string
+  textEventCount: (count: number) => string
+  severities: Record<string, string>
+  /** Overrides of the English labels in NOTIFICATION_EVENTS */
+  events?: Record<NotificationEventKey, { label: string; description: string }>
   // Test email
   testSubject: string
   testPreview: string
@@ -90,6 +97,11 @@ const EMAIL_STRINGS: Record<string, EmailStrings> = {
     rowSeverity: 'Severity',
     viewDashboard: 'View in Dashboard',
     viewDetails: 'View Details',
+    rowCount: 'Occurrences',
+    textHeading: 'ControlSphere Notification',
+    textView: 'View',
+    textEventCount: (n) => `${n} event${n !== 1 ? 's' : ''}`,
+    severities: {},
     testSubject: 'ControlSphere \u2013 Test Notification',
     testPreview: 'Your notification system is working correctly.',
     testIntro: 'This is a test notification from ControlSphere. Your email notification system is configured correctly and working as expected.',
@@ -120,6 +132,28 @@ const EMAIL_STRINGS: Record<string, EmailStrings> = {
     rowSeverity: 'Schweregrad',
     viewDashboard: 'Im Dashboard anzeigen',
     viewDetails: 'Details anzeigen',
+    rowCount: 'Anzahl',
+    textHeading: 'ControlSphere-Benachrichtigung',
+    textView: 'Ansehen',
+    textEventCount: (n) => `${n} Ereignis${n !== 1 ? 'se' : ''}`,
+    severities: { critical: 'Kritisch', high: 'Hoch', medium: 'Mittel', low: 'Niedrig' },
+    events: {
+      criticalCve:             { label: 'Kritische Schwachstelle gefunden', description: 'In installierten Paketen wurde eine kritische Schwachstelle gefunden' },
+      highCve:                 { label: 'Schwachstelle mit hohem Schweregrad', description: 'In installierten Paketen wurde eine Schwachstelle mit hohem Schweregrad gefunden' },
+      securityEvent:           { label: 'Sicherheitsereignis', description: 'Fehlgeschlagene Anmeldung oder verdächtige Aktivität erkannt' },
+      integrityViolation:      { label: 'Integritätsverletzung', description: 'Geänderte Dateien oder Konfigurationsabweichung auf einer Maschine erkannt' },
+      eventsResolved:          { label: 'Sicherheitsereignisse behoben', description: 'Sicherheitsereignisse wurden als behoben markiert' },
+      agentRegistered:         { label: 'Neuer Agent registriert', description: 'Eine neue Maschine hat sich erstmals verbunden und registriert' },
+      agentOffline:            { label: 'Agent offline', description: 'Eine überwachte Maschine hat die Verbindung zum Server verloren' },
+      machineDeleted:          { label: 'Maschine gelöscht', description: 'Eine Maschine wurde dauerhaft aus ControlSphere entfernt' },
+      scanCompleted:           { label: 'Sicherheitsscan abgeschlossen', description: 'Ein vollständiger Sicherheitsscan wurde beendet' },
+      serverUpdateAvailable:   { label: 'Server-Update verfügbar', description: 'Eine neue Version des ControlSphere-Servers ist auf GitHub verfügbar' },
+      machineUpdatesAvailable: { label: 'Maschinen-Updates verfügbar', description: 'Auf verwalteten Maschinen stehen System- oder Paket-Updates aus' },
+      userCreated:             { label: 'Neuer Benutzer angelegt', description: 'In ControlSphere wurde ein neues Benutzerkonto angelegt' },
+      userRoleChanged:         { label: 'Benutzerrolle geändert', description: 'Die Rolle oder die Rechte eines Benutzers wurden geändert' },
+      loginBlocked:            { label: 'Anmeldeversuch blockiert', description: 'Eine Anmeldung wurde wegen eines deaktivierten Kontos oder zu vieler Versuche blockiert' },
+      bulkJobCompleted:        { label: 'Bulk-Job abgeschlossen', description: 'Ein Bulk-Job wurde auf den Zielmaschinen beendet' },
+    },
     testSubject: 'ControlSphere \u2013 Test-Benachrichtigung',
     testPreview: 'Dein Benachrichtigungssystem funktioniert korrekt.',
     testIntro: 'Dies ist eine Test-Benachrichtigung von ControlSphere. Dein E-Mail-Benachrichtigungssystem ist korrekt konfiguriert und funktioniert wie erwartet.',
@@ -144,6 +178,14 @@ const EMAIL_STRINGS: Record<string, EmailStrings> = {
 
 function strings(lang?: string): EmailStrings {
   return EMAIL_STRINGS[lang ?? 'en'] ?? EMAIL_STRINGS.en
+}
+
+function eventTexts(s: EmailStrings, event: NotificationEventKey): { label: string; description: string } {
+  return s.events?.[event] ?? NOTIFICATION_EVENTS[event]
+}
+
+function severityText(s: EmailStrings, severity: string): string {
+  return s.severities[severity] ?? severity
 }
 
 // ─── Severity helpers ────────────────────────────────────────────────────────
@@ -319,12 +361,13 @@ interface EventCardOpts {
   subtitle?: string
   rows: Array<{ label: string; value: string }>
   severity?: string
+  severityLabel?: string
   actionUrl?: string
   actionLabel?: string
 }
 
 function renderEventCard(opts: EventCardOpts): string {
-  const { icon, iconBg, title, subtitle, rows, severity, actionUrl, actionLabel } = opts
+  const { icon, iconBg, title, subtitle, rows, severity, severityLabel, actionUrl, actionLabel } = opts
   const sevColor = severity ? severityColor(severity) : null
   const sevBg    = severity ? severityBg(severity) : null
 
@@ -335,7 +378,7 @@ function renderEventCard(opts: EventCardOpts): string {
     </tr>`).join('')
 
   const severityBadge = sevColor && severity ? `
-    <span style="display:inline-block;padding:2px 8px;border-radius:4px;font-size:11px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase;color:${sevColor};background-color:${sevBg};border:1px solid ${sevColor}33;margin-left:8px;">${escapeHtml(severity)}</span>` : ''
+    <span style="display:inline-block;padding:2px 8px;border-radius:4px;font-size:11px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase;color:${sevColor};background-color:${sevBg};border:1px solid ${sevColor}33;margin-left:8px;">${escapeHtml(severityLabel || severity)}</span>` : ''
 
   const actionBtn = actionUrl ? `
     <tr><td colspan="2" style="padding-top:16px;">
@@ -393,6 +436,8 @@ export interface DigestItem {
   severity?: string
   timestamp: Date
   extra?: Record<string, string>
+  /** Number of identical events condensed into this entry; timestamp is the latest */
+  count?: number
 }
 
 /** Renders a test email */
@@ -446,11 +491,11 @@ export function renderImmediateEmail(opts: {
   const subject = `${severityPrefix}ControlSphere: ${title}`
 
   const rows: Array<{ label: string; value: string }> = [
-    { label: s.rowEvent, value: cfg.label },
+    { label: s.rowEvent, value: eventTexts(s, event).label },
     { label: s.rowTime,  value: timestamp.toLocaleString(locale, { timeZoneName: 'short' }) },
   ]
   if (machineName) rows.push({ label: s.rowMachine, value: machineName })
-  if (severity)    rows.push({ label: s.rowSeverity, value: severity.toUpperCase() })
+  if (severity)    rows.push({ label: s.rowSeverity, value: severityText(s, severity).toUpperCase() })
   if (extra) {
     for (const [k, v] of Object.entries(extra)) {
       rows.push({ label: k, value: String(v) })
@@ -471,20 +516,20 @@ export function renderImmediateEmail(opts: {
 
   const body = `
 <p class="cs-body-text" style="font-size:14px;line-height:1.7;margin:0 0 20px;">${escapeHtml(description)}</p>
-${renderEventCard({ icon, iconBg: bg, title, rows, severity, actionUrl, actionLabel: s.viewDashboard })}`
+${renderEventCard({ icon, iconBg: bg, title, rows, severity, severityLabel: severity && severityText(s, severity), actionUrl, actionLabel: s.viewDashboard })}`
 
   const html = renderLayout(title, description, body, serverUrl, lang)
   const text = [
-    `ControlSphere Notification: ${title}`,
+    `${s.textHeading}: ${title}`,
     ``,
     description,
     ``,
-    `${s.rowEvent}: ${cfg.label}`,
+    `${s.rowEvent}: ${eventTexts(s, event).label}`,
     `${s.rowTime}: ${timestamp.toISOString()}`,
     machineName ? `${s.rowMachine}: ${machineName}` : null,
-    severity ? `${s.rowSeverity}: ${severity}` : null,
+    severity ? `${s.rowSeverity}: ${severityText(s, severity)}` : null,
     ...(extra ? Object.entries(extra).map(([k, v]) => `${k}: ${v}`) : []),
-    actionUrl ? `\nView: ${actionUrl}` : null,
+    actionUrl ? `\n${s.textView}: ${actionUrl}` : null,
   ].filter(Boolean).join('\n')
 
   return { subject, html, text }
@@ -534,7 +579,6 @@ export function renderDigestEmail(opts: {
     body += renderSectionHeading(catLabel, catItems.length)
 
     for (const item of catItems) {
-      const cfg = NOTIFICATION_EVENTS[item.event]
       const iconMap: Record<string, { icon: string; bg: string }> = {
         security:       { icon: '🛡', bg: 'rgba(239,68,68,0.12)' },
         machines:       { icon: '🖥', bg: 'rgba(34,211,238,0.1)' },
@@ -546,8 +590,9 @@ export function renderDigestEmail(opts: {
       const rows: Array<{ label: string; value: string }> = [
         { label: s.rowTime, value: item.timestamp.toLocaleString(locale, { timeZoneName: 'short' }) },
       ]
+      if (item.count && item.count > 1) rows.push({ label: s.rowCount, value: String(item.count) })
       if (item.machineName) rows.push({ label: s.rowMachine, value: item.machineName })
-      if (item.severity)    rows.push({ label: s.rowSeverity, value: item.severity.toUpperCase() })
+      if (item.severity)    rows.push({ label: s.rowSeverity, value: severityText(s, item.severity).toUpperCase() })
       if (item.extra) {
         for (const [k, v] of Object.entries(item.extra)) rows.push({ label: k, value: String(v) })
       }
@@ -559,8 +604,9 @@ export function renderDigestEmail(opts: {
       body += renderEventCard({
         icon, iconBg: bg,
         title: item.title,
-        subtitle: cfg?.description,
+        subtitle: eventTexts(s, item.event)?.description,
         rows, severity: item.severity,
+        severityLabel: item.severity && severityText(s, item.severity),
         actionUrl, actionLabel: s.viewDetails,
       })
     }
@@ -569,9 +615,9 @@ export function renderDigestEmail(opts: {
   const html = renderLayout(`${s.digestSubjectPrefix} \u2013 ${dateStr}`, preview, body, serverUrl, lang)
   const text = [
     subject,
-    `${items.length} ${lang === 'de' ? 'Ereignisse' : 'events'}`,
+    s.textEventCount(items.length),
     ``,
-    ...items.map(i => `[${NOTIFICATION_EVENTS[i.event]?.label || i.event}] ${i.title} (${i.timestamp.toISOString()})`),
+    ...items.map(i => `[${eventTexts(s, i.event)?.label || i.event}] ${i.title}${i.count && i.count > 1 ? ` (${i.count}×)` : ''} (${i.timestamp.toISOString()})`),
     serverUrl ? `\nDashboard: ${serverUrl}` : null,
   ].filter(Boolean).join('\n')
 

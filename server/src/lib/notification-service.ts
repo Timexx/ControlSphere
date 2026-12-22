@@ -15,6 +15,8 @@ import {
   type NotificationMode,
   type DigestItem,
 } from './email-templates'
+import { DigestBuffer } from './digest-buffer'
+import { getNotificationTexts, type NotificationTexts } from './notification-texts'
 
 interface NotificationConfig {
   enabled: boolean
@@ -36,7 +38,7 @@ interface NotificationConfig {
 
 // ─── Rate limiting ────────────────────────────────────────────────────────────
 
-const rateLimitCounters: Map<string, { count: number; resetAt: number }> = new Map()
+const rateLimitCounters: Map<string, { count: number; resetAt: number; warned?: boolean }> = new Map()
 const MAX_IMMEDIATE_PER_HOUR = 10
 
 function isRateLimited(eventKey: string): boolean {
@@ -53,22 +55,36 @@ function isRateLimited(eventKey: string): boolean {
   return false
 }
 
+/** Without a digest, surplus mails are lost; say so once per event type and hour. */
+function warnDiscarded(eventKey: string): void {
+  const entry = rateLimitCounters.get(eventKey)
+  if (!entry || entry.warned) return
+  entry.warned = true
+  console.warn(`[notifications] rate limit reached, discarding further "${eventKey}" mails (digest is disabled)`)
+}
+
+// Last reported number of pending updates per machine
+const reportedUpdates: Map<string, number> = new Map()
+
 // ─── Shared state on globalThis (survives hot-reload + shared across webpack/server modules) ──
 
 const g = globalThis as typeof globalThis & {
-  __notifDigestBuffer?: DigestItem[]
+  // An array is what earlier versions of this module left behind
+  __notifDigestBuffer?: DigestBuffer | DigestItem[]
   __notifDigestTimer?: ReturnType<typeof setTimeout> | null
   __notifHandlers?: Record<string, (...args: unknown[]) => void>
 }
-if (!g.__notifDigestBuffer) g.__notifDigestBuffer = []
 
-function getDigestBuffer(): DigestItem[] { return g.__notifDigestBuffer! }
+function getDigestBuffer(): DigestBuffer {
+  const current = g.__notifDigestBuffer
+  if (current && !Array.isArray(current)) return current
+  const buffer = new DigestBuffer()
+  for (const item of current ?? []) buffer.add(item)
+  g.__notifDigestBuffer = buffer
+  return buffer
+}
 function getDigestTimer(): ReturnType<typeof setTimeout> | null { return g.__notifDigestTimer ?? null }
 function setDigestTimer(t: ReturnType<typeof setTimeout> | null): void { g.__notifDigestTimer = t }
-
-function queueForDigest(item: DigestItem): void {
-  getDigestBuffer().push(item)
-}
 
 // ─── Config helpers ───────────────────────────────────────────────────────────
 
@@ -116,22 +132,25 @@ function parseRecipients(raw: string): string[] {
 
 // ─── Dispatch helper ──────────────────────────────────────────────────────────
 
+interface NotificationContent {
+  title: string
+  description: string
+  machineName?: string
+  machineId?: string
+  severity?: string
+  extra?: Record<string, string>
+}
+
 async function dispatchImmediate(
   cfg: NotificationConfig,
   eventKey: NotificationEventKey,
-  opts: {
-    title: string
-    description: string
-    machineName?: string
-    machineId?: string
-    severity?: string
-    extra?: Record<string, string>
-    serverUrl?: string | null
-    lang?: string
-  }
+  content: NotificationContent,
+  serverUrl: string | null,
+  lang: string
 ): Promise<void> {
   if (isRateLimited(eventKey)) {
-    queueForDigest({ event: eventKey, ...opts, timestamp: new Date() })
+    if (cfg.digestEnabled) getDigestBuffer().add({ event: eventKey, ...content, timestamp: new Date() })
+    else warnDiscarded(eventKey)
     return
   }
 
@@ -141,7 +160,9 @@ async function dispatchImmediate(
   const { subject, html, text } = renderImmediateEmail({
     event: eventKey,
     timestamp: new Date(),
-    ...opts,
+    ...content,
+    serverUrl,
+    lang,
   })
 
   const smtp = buildSmtpConfig(cfg)
@@ -151,7 +172,7 @@ async function dispatchImmediate(
     html,
     text,
     eventKey,
-    machineId: opts.machineId,
+    machineId: content.machineId,
   })
 
   console.log(`[notifications] email sent (event: ${eventKey})`)
@@ -159,14 +180,7 @@ async function dispatchImmediate(
 
 async function maybeNotify(
   eventKey: NotificationEventKey,
-  opts: {
-    title: string
-    description: string
-    machineName?: string
-    machineId?: string
-    severity?: string
-    extra?: Record<string, string>
-  }
+  build: (texts: NotificationTexts) => NotificationContent
 ): Promise<void> {
   try {
     const cfg = await getConfig()
@@ -176,13 +190,15 @@ async function maybeNotify(
     const mode = getMode(settings, eventKey)
 
     if (mode === 'off') return
+    if (mode === 'digest' && !cfg.digestEnabled) return
 
     const [serverUrl, lang] = await Promise.all([getServerUrl(), getAdminLanguage()])
+    const content = build(getNotificationTexts(lang))
 
     if (mode === 'immediate') {
-      await dispatchImmediate(cfg, eventKey, { ...opts, serverUrl, lang })
+      await dispatchImmediate(cfg, eventKey, content, serverUrl, lang)
     } else if (mode === 'digest') {
-      queueForDigest({ event: eventKey, ...opts, timestamp: new Date() })
+      getDigestBuffer().add({ event: eventKey, ...content, timestamp: new Date() })
     }
   } catch (err) {
     console.error(`[notifications] error in maybeNotify for "${eventKey}":`, err)
@@ -232,24 +248,20 @@ async function onSecurityEvent(data: unknown): Promise<void> {
   if (event.type === 'integrity') eventKey = 'integrityViolation'
 
   const machineName = await getMachineName(machineId)
-  await maybeNotify(eventKey, {
-    title: `Security Event: ${event.message}`,
-    description: `A security event was detected on ${machineName}.`,
+  await maybeNotify(eventKey, t => ({
+    title: t.securityEvent.title(event.message),
+    description: t.securityEvent.description(machineName),
     machineName,
     machineId,
     severity: event.severity,
-    extra: { Type: event.type },
-  })
+    extra: { [t.labels.type]: event.type },
+  }))
 }
 
 async function onScanCompleted(data: unknown): Promise<void> {
   const { machineId, summary } = data as {
     machineId: string
     summary: {
-      criticalCount?: number
-      highCount?: number
-      mediumCount?: number
-      lowCount?: number
       totalPackages?: number
       total?: number
       updates?: number
@@ -257,59 +269,103 @@ async function onScanCompleted(data: unknown): Promise<void> {
     }
   }
   if (!summary) return
-  const critical = summary.criticalCount ?? 0
-  const high = summary.highCount ?? 0
   const updates = summary.updates ?? 0
   const securityUpdates = summary.securityUpdates ?? 0
 
   const machineName = await getMachineName(machineId)
 
-  if (critical > 0) {
-    await maybeNotify('criticalCve', {
-      title: `${critical} Critical CVE${critical > 1 ? 's' : ''} Found`,
-      description: `A security scan on ${machineName} found ${critical} critical vulnerability match${critical > 1 ? 'es' : ''}.`,
-      machineName, machineId, severity: 'critical',
-      extra: { Critical: String(critical), High: String(high), Medium: String(summary.mediumCount ?? 0) },
-    })
-  } else if (high > 0) {
-    await maybeNotify('highCve', {
-      title: `${high} High CVE${high > 1 ? 's' : ''} Found`,
-      description: `A security scan on ${machineName} found ${high} high severity vulnerability match${high > 1 ? 'es' : ''}.`,
-      machineName, machineId, severity: 'high',
-      extra: { High: String(high), Medium: String(summary.mediumCount ?? 0) },
-    })
-  }
-
   const totalPackages = summary.totalPackages ?? summary.total ?? 0
-  await maybeNotify('scanCompleted', {
-    title: `Security Scan Completed: ${machineName}`,
-    description: `Scan finished. ${totalPackages} packages analysed.`,
+  await maybeNotify('scanCompleted', t => ({
+    title: t.scanCompleted.title(machineName),
+    description: t.scanCompleted.description(totalPackages),
     machineName, machineId,
-    extra: { Packages: String(totalPackages), Critical: String(critical), High: String(high) },
-  })
+    extra: { [t.labels.packages]: String(totalPackages) },
+  }))
 
-  // Notify if OS-level package updates or security patches are pending
+  // Scans repeat every 30 minutes, so only a changed number is news
   const pendingUpdates = updates + securityUpdates
-  if (pendingUpdates > 0) {
-    await maybeNotify('machineUpdatesAvailable', {
-      title: `${pendingUpdates} Update${pendingUpdates > 1 ? 's' : ''} Available: ${machineName}`,
-      description: `Package updates are available on ${machineName}.`,
+  if (pendingUpdates === 0) {
+    reportedUpdates.delete(machineId)
+  } else if (reportedUpdates.get(machineId) !== pendingUpdates) {
+    reportedUpdates.set(machineId, pendingUpdates)
+    await maybeNotify('machineUpdatesAvailable', t => ({
+      title: t.machineUpdates.title(pendingUpdates, machineName),
+      description: t.machineUpdates.description(machineName),
       machineName, machineId,
       extra: {
-        'Package Updates': String(updates),
-        'Security Patches': String(securityUpdates),
+        [t.labels.packageUpdates]: String(updates),
+        [t.labels.securityPatches]: String(securityUpdates),
       },
-    })
+    }))
   }
+}
+
+const MAX_LISTED_VULNERABILITIES = 10
+
+async function onVulnerabilitiesFound(data: unknown): Promise<void> {
+  const { machineId, critical, high, items } = data as {
+    machineId: string
+    critical: number
+    high: number
+    items: Array<{ cveId: string; severity: string; packageName: string; fixedVersion: string | null }>
+  }
+  if (critical <= 0 && high <= 0) return
+
+  const machineName = await getMachineName(machineId)
+  const listed = [...items]
+    .sort((a, b) => Number(b.severity === 'critical') - Number(a.severity === 'critical'))
+    .slice(0, MAX_LISTED_VULNERABILITIES)
+
+  await maybeNotify(critical > 0 ? 'criticalCve' : 'highCve', t => {
+    const texts = t.vulnerabilities
+    // One row per CVE; several affected packages share it
+    const rows: Record<string, string> = {}
+    for (const item of listed) {
+      const line = [item.packageName, item.fixedVersion && texts.fixedIn(item.fixedVersion)].filter(Boolean).join(' · ')
+      rows[item.cveId] = rows[item.cveId] ? `${rows[item.cveId]}; ${line}` : line
+    }
+    const total = critical + high
+    const description = texts.description(machineName, critical, high)
+    return {
+      title: critical > 0 ? texts.criticalTitle(critical, machineName) : texts.highTitle(high, machineName),
+      description: total > listed.length ? `${description} ${texts.truncated(listed.length, total)}` : description,
+      machineName, machineId,
+      severity: critical > 0 ? 'critical' : 'high',
+      extra: rows,
+    }
+  })
+}
+
+async function onJobFinished(data: unknown): Promise<void> {
+  const job = data as {
+    jobId: string
+    name: string
+    status: 'SUCCESS' | 'FAILED' | 'ABORTED'
+    total: number
+    succeeded: number
+    failed: number
+  }
+  await maybeNotify('bulkJobCompleted', t => {
+    const texts = { SUCCESS: t.jobSucceeded, FAILED: t.jobFailed, ABORTED: t.jobAborted }[job.status]
+    return {
+      title: texts.title(job.name),
+      description: texts.description(job),
+      extra: {
+        [t.labels.succeeded]: String(job.succeeded),
+        [t.labels.failed]: String(job.failed),
+        [t.labels.total]: String(job.total),
+      },
+    }
+  })
 }
 
 async function onUpdateAvailable(data: unknown): Promise<void> {
   const { aheadBy } = data as { latestSha: string; aheadBy: number }
-  await maybeNotify('serverUpdateAvailable', {
-    title: 'Server Update Available',
-    description: `A new version of ControlSphere is available (${aheadBy} commit${aheadBy !== 1 ? 's' : ''} ahead).`,
-    extra: { 'Commits ahead': String(aheadBy) },
-  })
+  await maybeNotify('serverUpdateAvailable', t => ({
+    title: t.serverUpdate.title,
+    description: t.serverUpdate.description(aheadBy),
+    extra: { [t.labels.commitsAhead]: String(aheadBy) },
+  }))
 }
 
 async function onAuditLog(data: unknown): Promise<void> {
@@ -326,68 +382,59 @@ async function onAuditLog(data: unknown): Promise<void> {
   switch (log.action) {
     case 'USER_CREATED': {
       // Audit details use targetUsername (see admin/users/route.ts)
-      const username = parsed.targetUsername || parsed.username || 'unknown'
+      const username = parsed.targetUsername || parsed.username
       const role = parsed.targetRole || parsed.role || ''
-      await maybeNotify('userCreated', {
-        title: `New User Created: ${username}`,
-        description: `A new user account was created in ControlSphere.`,
-        extra: { Username: username, Role: role },
-      })
+      await maybeNotify('userCreated', t => ({
+        title: t.userCreated.title(username || t.unknownUser),
+        description: t.userCreated.description,
+        extra: { [t.labels.username]: username || t.unknownUser, [t.labels.role]: role },
+      }))
       break
     }
     case 'USER_ROLE_CHANGED': {
       // Audit details use targetUsername, newRole (see admin/users/[id]/route.ts)
-      const username = parsed.targetUsername || parsed.username || 'unknown'
+      const username = parsed.targetUsername || parsed.username
       const newRole  = parsed.newRole || parsed.role || ''
       const oldRole  = parsed.previousRole || ''
-      await maybeNotify('userRoleChanged', {
-        title: `User Role Changed: ${username}`,
-        description: `A user's role was updated in ControlSphere.`,
-        extra: Object.fromEntries(
-          [['Username', username], ['New Role', newRole], oldRole ? ['Previous Role', oldRole] : null]
-            .filter(Boolean) as [string, string][]
-        ),
-      })
+      await maybeNotify('userRoleChanged', t => ({
+        title: t.userRoleChanged.title(username || t.unknownUser),
+        description: t.userRoleChanged.description,
+        extra: {
+          [t.labels.username]: username || t.unknownUser,
+          [t.labels.newRole]: newRole,
+          ...(oldRole ? { [t.labels.previousRole]: oldRole } : {}),
+        },
+      }))
       break
     }
     case 'USER_DEACTIVATED': {
-      const username = parsed.targetUsername || parsed.username || 'unknown'
-      await maybeNotify('loginBlocked', {
-        title: `User Deactivated: ${username}`,
-        description: `A user account was deactivated.`,
-        extra: { Username: username },
-      })
+      const username = parsed.targetUsername || parsed.username
+      await maybeNotify('loginBlocked', t => ({
+        title: t.userDeactivated.title(username || t.unknownUser),
+        description: t.userDeactivated.description,
+        extra: { [t.labels.username]: username || t.unknownUser },
+      }))
       break
     }
     case 'USER_LOGIN_BLOCKED': {
-      const username = parsed.username || parsed.targetUsername || 'unknown'
-      await maybeNotify('loginBlocked', {
-        title: `Login Attempt Blocked`,
-        description: `A login attempt was blocked for user: ${username}.`,
-        extra: { Username: username },
-      })
+      const username = parsed.username || parsed.targetUsername
+      await maybeNotify('loginBlocked', t => ({
+        title: t.loginBlocked.title,
+        description: t.loginBlocked.description(username || t.unknownUser),
+        extra: { [t.labels.username]: username || t.unknownUser },
+      }))
       break
     }
     case 'MACHINE_DELETED': {
       const hostname = parsed.hostname || parsed.machineId || 'unknown'
       const machineId = parsed.machineId || ''
-      await maybeNotify('machineDeleted', {
-        title: `Machine Deleted: ${hostname}`,
-        description: `A machine was permanently removed from ControlSphere.`,
+      await maybeNotify('machineDeleted', t => ({
+        title: t.machineDeleted.title(hostname),
+        description: t.machineDeleted.description,
         machineName: hostname,
         machineId,
-        extra: hostname !== machineId ? { Hostname: hostname } : {},
-      })
-      break
-    }
-    case 'BULK_JOB_CREATED': {
-      const command = parsed.command || ''
-      const targetCount = parsed.targetCount || ''
-      await maybeNotify('bulkJobCompleted', {
-        title: `Bulk Job Created`,
-        description: `A bulk management job was dispatched across ${targetCount || 'multiple'} machines.`,
-        extra: command ? { Command: command, Targets: targetCount } : {},
-      })
+        extra: hostname !== machineId ? { [t.labels.hostname]: hostname } : {},
+      }))
       break
     }
     default:
@@ -398,33 +445,33 @@ async function onAuditLog(data: unknown): Promise<void> {
 
 async function onAgentRegistered(data: unknown): Promise<void> {
   const { machineId, hostname } = data as { machineId: string; hostname: string }
-  await maybeNotify('agentRegistered', {
-    title: `New Agent Registered: ${hostname}`,
-    description: `A new machine has connected and registered with ControlSphere for the first time.`,
+  await maybeNotify('agentRegistered', t => ({
+    title: t.agentRegistered.title(hostname),
+    description: t.agentRegistered.description,
     machineName: hostname,
     machineId,
-  })
+  }))
 }
 
 async function onMachineOffline(data: unknown): Promise<void> {
   const { machineId, hostname } = data as { machineId: string; hostname: string }
-  await maybeNotify('agentOffline', {
-    title: `Agent Went Offline: ${hostname}`,
-    description: `The machine ${hostname} lost connection to ControlSphere.`,
+  await maybeNotify('agentOffline', t => ({
+    title: t.agentOffline.title(hostname),
+    description: t.agentOffline.description(hostname),
     machineName: hostname,
     machineId,
-  })
+  }))
 }
 
 async function onSecurityEventsResolved(data: unknown): Promise<void> {
   const { machineId, resolvedCount } = data as { machineId: string; resolvedCount: number }
   const machineName = await getMachineName(machineId)
-  await maybeNotify('eventsResolved', {
-    title: `${resolvedCount} Security Event${resolvedCount !== 1 ? 's' : ''} Resolved`,
-    description: `Security events were marked as resolved on ${machineName}.`,
+  await maybeNotify('eventsResolved', t => ({
+    title: t.eventsResolved.title(resolvedCount),
+    description: t.eventsResolved.description(machineName),
     machineName, machineId,
-    extra: { Resolved: String(resolvedCount) },
-  })
+    extra: { [t.labels.resolved]: String(resolvedCount) },
+  }))
 }
 
 // ─── Digest scheduler ─────────────────────────────────────────────────────────
@@ -444,68 +491,29 @@ function msUntilNextDigest(hour: number, minute: number, days: number[]): number
   return 86_400_000
 }
 
-/**
- * Deduplicate digest items: for recurring status events (updates available,
- * scan completed, agent offline, …) only the latest entry per machine matters.
- * One-off action events (user created, bulk job, …) are always kept.
- */
-function deduplicateDigestItems(items: DigestItem[]): DigestItem[] {
-  // Events where only the latest per machine is meaningful
-  const latestPerMachine: Set<NotificationEventKey> = new Set([
-    'machineUpdatesAvailable',
-    'scanCompleted',
-    'agentOffline',
-    'serverUpdateAvailable',
-    'highCve',
-    'criticalCve',
-  ])
-
-  const seen = new Map<string, number>() // key → index in result
-  const result: DigestItem[] = []
-
-  // Walk newest-first so the first hit per key wins
-  for (let i = items.length - 1; i >= 0; i--) {
-    const item = items[i]
-    if (latestPerMachine.has(item.event)) {
-      const key = `${item.event}::${item.machineId ?? '_global'}`
-      if (!seen.has(key)) {
-        seen.set(key, result.length)
-        result.push(item)
-      }
-    } else {
-      result.push(item)
-    }
-  }
-
-  result.reverse() // restore chronological order
-  return result
-}
-
 async function sendDigest(): Promise<void> {
   const buffer = getDigestBuffer()
-  if (buffer.length === 0) {
+  if (buffer.size === 0) {
     scheduleNextDigest()
     return
   }
 
   try {
     const cfg = await getConfig()
-    if (!cfg || !cfg.digestEnabled) {
-      scheduleNextDigest()
-      return
-    }
+    if (!cfg || !cfg.digestEnabled) return
 
     const recipients = parseRecipients(cfg.recipientEmails)
-    if (recipients.length === 0) { scheduleNextDigest(); return }
+    if (recipients.length === 0) return
 
     const [serverUrl, lang] = await Promise.all([getServerUrl(), getAdminLanguage()])
-    const items = deduplicateDigestItems([...buffer])
+    const snapshot = buffer.snapshot()
+    const { items, dropped } = snapshot
     const { subject, html, text } = renderDigestEmail({ items, date: new Date(), serverUrl, lang })
     const smtp = buildSmtpConfig(cfg)
 
     await sendEmail(smtp, { to: recipients, subject, html, text, eventKey: 'digest' })
-    buffer.splice(0, items.length)
-    console.log(`[notifications] digest sent (${items.length} entries)`)
+    buffer.remove(snapshot)
+    console.log(`[notifications] digest sent (${items.length} entries${dropped ? `, ${dropped} older dropped` : ''})`)
   } catch (err) {
     console.error('[notifications] Error sending digest (events preserved for retry):', err)
   } finally {
@@ -514,10 +522,12 @@ async function sendDigest(): Promise<void> {
 }
 
 function scheduleNextDigest(): void {
-  const prev = getDigestTimer()
-  if (prev) clearTimeout(prev)
   prisma.notificationConfig.findUnique({ where: { id: 'global' } }).then(cfg => {
+    // Cleared only now: overlapping calls must not leave a second timer behind
+    const prev = getDigestTimer()
+    if (prev) clearTimeout(prev)
     if (!cfg || !cfg.digestEnabled) {
+      getDigestBuffer().clear()
       setDigestTimer(null)
       return
     }
@@ -538,6 +548,8 @@ function buildHandlers(): Record<string, (...args: unknown[]) => void> {
     security_events_resolved:(d: unknown) => { onSecurityEventsResolved(d).catch(e => console.error('[notifications] security_events_resolved handler error:', e)) },
     agent_registered:        (d: unknown) => { onAgentRegistered(d).catch(e => console.error('[notifications] agent_registered handler error:', e)) },
     machine_offline:         (d: unknown) => { onMachineOffline(d).catch(e => console.error('[notifications] machine_offline handler error:', e)) },
+    job_finished:            (d: unknown) => { onJobFinished(d).catch(e => console.error('[notifications] job_finished handler error:', e)) },
+    vulnerabilities_found:   (d: unknown) => { onVulnerabilitiesFound(d).catch(e => console.error('[notifications] vulnerabilities_found handler error:', e)) },
   }
 }
 
@@ -588,14 +600,14 @@ export const notificationService = {
     handlersRegistered: boolean
     listenerCounts: Record<string, number>
   } {
-    const buffer = getDigestBuffer()
+    const { items } = getDigestBuffer().snapshot()
     const counts: Record<string, number> = {}
-    for (const event of ['security_event', 'scan_completed', 'update_available', 'audit_log', 'security_events_resolved', 'agent_registered', 'machine_offline']) {
+    for (const event of Object.keys(buildHandlers())) {
       counts[event] = (realtimeEvents as any).listenerCount?.(event) ?? -1
     }
     return {
-      digestBufferSize: buffer.length,
-      digestBufferEvents: buffer.map(i => `${i.event}: ${i.title}`),
+      digestBufferSize: items.length,
+      digestBufferEvents: items.map(i => `${i.event}: ${i.title}`),
       digestTimerActive: getDigestTimer() !== null,
       handlersRegistered: !!g.__notifHandlers,
       listenerCounts: counts,
