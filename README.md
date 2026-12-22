@@ -126,6 +126,7 @@ The script automatically:
 - ✅ Installs dependencies and runs database migrations
 - ✅ Builds the production server
 - ✅ **Creates and starts a systemd service** — server runs immediately and starts on boot
+- ✅ Sets up a second service for updates from the web UI, and a sudo rule that lets the owner of the directory start, stop and restart ControlSphere (nothing else)
 
 After setup completes, the server is **already running** at `http://your-server-ip:3000`.
 
@@ -137,6 +138,15 @@ sudo systemctl status controlsphere    # check status
 sudo systemctl restart controlsphere   # restart
 sudo systemctl stop controlsphere      # stop
 sudo journalctl -u controlsphere -f    # view logs
+```
+
+**Update:** open *System → Update* in the web UI, or run `./update-system.sh` as the owner of the directory. Both follow the checked out branch:
+- The new version is built next to the running one. The server only goes down for the restart; if the new version does not start, the previous one is put back.
+- Commits and changed files that are not on GitHub are never discarded. If they are in the way, the update stops and changes nothing.
+
+Installations from before December 2026 need this once, the web UI shows the command too:
+```bash
+sudo bash scripts/install-service.sh --update-only
 ```
 
 ---

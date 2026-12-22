@@ -1,0 +1,2 @@
+# ControlSphere: scripts/deploy.sh restarts the server without a password
+@USER@ ALL=(root) NOPASSWD: @SYSTEMCTL@ start controlsphere.service, @SYSTEMCTL@ stop controlsphere.service, @SYSTEMCTL@ restart controlsphere.service

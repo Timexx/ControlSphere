@@ -1,14 +1,15 @@
 /**
  * Server Update Checker
  *
- * Periodically checks the GitHub repository for new commits on main.
+ * Periodically checks GitHub for new commits on the checked out branch, the one
+ * that update-system.sh follows. Without git (Docker) that is main.
  * Caches the result in memory with a configurable TTL (default 6h).
  * Uses the global singleton pattern to survive hot reloading.
  */
 
 import fs from 'fs'
 import path from 'path'
-import { execSync } from 'child_process'
+import { execFileSync } from 'child_process'
 import { realtimeEvents } from './realtime-events'
 
 // ── Types ──────────────────────────────────────────────────────────────
@@ -30,8 +31,8 @@ export interface UpdateInfo {
   checkedAt: string
   lastLogPath: string | null
   /**
-   * GitHub does not know the running commit. An update resets the working tree
-   * to the version there, so commits that were never pushed would be lost.
+   * GitHub does not know the running commit. An update never discards commits,
+   * so there is none until they are pushed.
    */
   unpublished?: boolean
   /** GitHub could not be asked; the rest is the last known state */
@@ -44,7 +45,6 @@ const GITHUB_REPO = 'Timexx/ControlSphere'
 const GITHUB_API = `https://api.github.com/repos/${GITHUB_REPO}`
 const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000 // 6 hours
 const MAX_COMMITS_DISPLAY = 20
-const MAX_LOG_FILES = 10
 
 // ── Implementation ─────────────────────────────────────────────────────
 
@@ -66,15 +66,28 @@ class UpdateChecker {
     // Build SHA missing — resolve from git at runtime (once)
     if (this.resolvedSha) return this.resolvedSha
     try {
-      this.resolvedSha = execSync('git rev-parse --short HEAD', {
-        cwd: this.installDir,
-        timeout: 5000,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }).toString().trim()
+      this.resolvedSha = this.git('rev-parse', '--short', 'HEAD')
       return this.resolvedSha
     } catch {
       return 'dev'
     }
+  }
+
+  /** The branch may change while the server runs, so it is asked every time. */
+  private get branch(): string {
+    try {
+      return this.git('symbolic-ref', '--short', 'HEAD')
+    } catch {
+      return 'main'
+    }
+  }
+
+  private git(...args: string[]): string {
+    return execFileSync('git', args, {
+      cwd: this.installDir,
+      timeout: 5000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).toString().trim()
   }
 
   get installDir(): string {
@@ -98,23 +111,6 @@ class UpdateChecker {
       return path.join(this.logsDir, files[0])
     } catch {
       return null
-    }
-  }
-
-  /** Clean old log files, keeping only the last MAX_LOG_FILES */
-  cleanOldLogs(): void {
-    try {
-      if (!fs.existsSync(this.logsDir)) return
-      const files = fs.readdirSync(this.logsDir)
-        .filter(f => f.startsWith('update-') && f.endsWith('.log'))
-        .sort()
-      if (files.length <= MAX_LOG_FILES) return
-      const toDelete = files.slice(0, files.length - MAX_LOG_FILES)
-      for (const f of toDelete) {
-        fs.unlinkSync(path.join(this.logsDir, f))
-      }
-    } catch {
-      // non-critical
     }
   }
 
@@ -144,7 +140,7 @@ class UpdateChecker {
 
     try {
       // Use compare endpoint to get commit diff
-      const res = await fetch(`${GITHUB_API}/compare/${sha}...main`, {
+      const res = await fetch(`${GITHUB_API}/compare/${sha}...${encodeURIComponent(this.branch)}`, {
         headers: {
           Accept: 'application/vnd.github.v3+json',
           'User-Agent': 'ControlSphere-UpdateChecker',
@@ -213,7 +209,7 @@ class UpdateChecker {
 
   /** Fallback when SHA is not found in compare (e.g. after force push) */
   private async fallbackCheck(): Promise<UpdateInfo> {
-    const res = await fetch(`${GITHUB_API}/commits?per_page=1&sha=main`, {
+    const res = await fetch(`${GITHUB_API}/commits?per_page=1&sha=${encodeURIComponent(this.branch)}`, {
       headers: {
         Accept: 'application/vnd.github.v3+json',
         'User-Agent': 'ControlSphere-UpdateChecker',

@@ -22,8 +22,8 @@ describe('nextProgress', () => {
   it('ends with the status file or with a new version', () => {
     expect(nextProgress(STARTED, check({ updateStatus: { phase: 'completed' } }), 'aaa')).toEqual({ state: 'done' })
     expect(nextProgress(STARTED, check({ currentSha: 'bbb' }), 'aaa')).toEqual({ state: 'done' })
-    const failed = nextProgress(STARTED, check({ updateStatus: { phase: 'failed', message: 'npm' } }), 'aaa')
-    expect(failed).toEqual({ state: 'failed', detail: 'npm' })
+    const failed = nextProgress(STARTED, check({ updateStatus: { phase: 'failed', code: 'build_failed', message: 'npm' } }), 'aaa')
+    expect(failed).toEqual({ state: 'failed', code: 'build_failed', detail: 'npm' })
     expect(nextProgress(failed, check({ currentSha: 'bbb' }), 'aaa')).toBe(failed)
   })
 })

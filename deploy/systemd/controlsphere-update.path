@@ -1,0 +1,10 @@
+# The server runs with NoNewPrivileges and cannot start a service itself.
+# It asks for an update by creating this file.
+[Unit]
+Description=ControlSphere update request
+
+[Path]
+PathExists=@ROOT@/logs/update-request
+
+[Install]
+WantedBy=multi-user.target

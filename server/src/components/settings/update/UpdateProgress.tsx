@@ -10,6 +10,8 @@ import PageHeading from '@/components/ui/PageHeading'
 import { cn } from '@/lib/utils'
 import { UPDATE_STEPS, type Progress, type Started } from './update-progress'
 
+const FAILURES = ['fetch_failed', 'local_changes', 'diverged', 'build_failed', 'rolled_back', 'down'] as const
+
 function useMinutes(since: number): string {
   const format = useFormatter()
   const [now, setNow] = useState(() => Date.now())
@@ -38,10 +40,12 @@ export default function UpdateProgress({ progress, started, overdue, onClose }: 
     )
   }
   if (progress.state === 'failed') {
+    const code = FAILURES.find((known) => known === progress.code) ?? 'unknown'
     return (
       <>
         <PageHeading title={t('title.stopped')} />
         <Card>
+          <p className="mb-3 text-body">{t(`failures.${code}`)}</p>
           {progress.detail && <CodeBlock text={progress.detail} label={t('technical')} />}
           <Button className="mt-3" onClick={onClose}>{t('close')}</Button>
         </Card>

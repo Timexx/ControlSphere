@@ -6,12 +6,8 @@
 # service again and waits for a health check. If the check fails, the previous
 # build is restored automatically.
 #
-# Requirements (once, as root – see docs / setup-server.sh):
-#   /etc/sudoers.d/controlsphere:
-#   tim ALL=(root) NOPASSWD: /usr/bin/systemctl start controlsphere.service, \
-#     /usr/bin/systemctl stop controlsphere.service, \
-#     /usr/bin/systemctl restart controlsphere.service, \
-#     /usr/bin/systemctl start controlsphere-update.service
+# Requirement (once, as root): scripts/install-service.sh, which allows the owner
+# of this directory to start, stop and restart controlsphere.service.
 #
 # Usage: scripts/deploy.sh [--build-only] [--install] [--skip-migrate]
 #                          [--rollback] [--health-timeout SECONDS]
@@ -20,6 +16,9 @@
 #                     package-lock.json changed since the last deploy)
 #   --skip-migrate    do not run `prisma migrate deploy`
 #   --rollback        swap .next-prev back into place and restart
+#
+# Exit codes: 0 live, 1 stopped before the running version was touched,
+#   2 wrong usage, 3 unhealthy and rolled back, 4 unhealthy after the rollback
 #
 # Notes:
 #   * Migrations run BEFORE the service is stopped, so they must be additive
@@ -33,6 +32,7 @@ set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/update-status.sh"
 SERVER_DIR="$REPO_DIR/server"
 
 SERVICE="${CS_SERVICE:-controlsphere.service}"
@@ -59,20 +59,23 @@ while [ $# -gt 0 ]; do
     --skip-migrate)   SKIP_MIGRATE=true ;;
     --rollback)       ROLLBACK=true ;;
     --health-timeout) shift; HEALTH_TIMEOUT="${1:?missing value}" ;;
-    -h|--help)        sed -n '2,30p' "$0"; exit 0 ;;
+    -h|--help)        sed -n '2,33p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
   shift
 done
 
 log()  { printf '[deploy %s] %s\n' "$(date +%H:%M:%S)" "$*"; }
-fail() { log "ERROR: $*"; exit 1; }
+fail() { log "ERROR: $1"; exit "${2:-1}"; }
 
 cd "$SERVER_DIR"
 
 # ── single instance ──────────────────────────────────────────────────────
-exec 9>"$SERVER_DIR/.deploy.lock"
-flock -n 9 || fail "another deploy is running"
+# update-system.sh already holds the lock and passes it on as descriptor 9.
+if [ "${CS_DEPLOY_LOCKED:-}" != 1 ]; then
+  exec 9>"$SERVER_DIR/.deploy.lock"
+  flock -n 9 || fail "another deploy is running"
+fi
 
 # ── helpers ──────────────────────────────────────────────────────────────
 svc() {
@@ -123,6 +126,7 @@ swap_in() {   # $1 = dir to activate, current .next goes to $2
 start_and_check() {
   log "starting $SERVICE"
   svc start
+  write_status health_check
   log "waiting for health check ($HEALTH_URL, max ${HEALTH_TIMEOUT}s)"
   wait_healthy
 }
@@ -138,7 +142,7 @@ if $ROLLBACK; then
     log "rollback OK"
     exit 0
   fi
-  fail "service not healthy after rollback – check 'systemctl status $SERVICE'"
+  fail "service not healthy after rollback – check 'systemctl status $SERVICE'" 4
 fi
 
 # ── preflight ────────────────────────────────────────────────────────────
@@ -150,6 +154,8 @@ log "deploying $(git -C "$REPO_DIR" rev-parse --abbrev-ref HEAD)@$HEAD_SHA"
 if [ -n "$(git -C "$REPO_DIR" status --porcelain --untracked-files=no)" ]; then
   log "WARNING: working tree has uncommitted changes – they will be deployed"
 fi
+
+write_status building
 
 # ── dependencies ─────────────────────────────────────────────────────────
 LOCK_HASH="$(sha256sum package-lock.json | cut -d' ' -f1)"
@@ -172,15 +178,18 @@ fi
 
 # ── agent binaries (rebuilt only if agent/ changed; atomic publish) ──────
 log "agent binaries"
+write_status building_agents
 bash "$SERVER_DIR/scripts/build-agents-if-needed.sh" || fail "agent build failed"
 
 # ── build into staging ───────────────────────────────────────────────────
 log "building into $STAGING"
+write_status building
 rm -rf "$STAGING"
 detach_prisma_engines
 BUILD_SHA="$HEAD_SHA" NEXT_DIST_DIR="$STAGING" npm run build
 [ -f "$STAGING/BUILD_ID" ] || fail "build produced no $STAGING/BUILD_ID"
 [ -f "$STAGING/custom-server.js" ] || fail "build produced no $STAGING/custom-server.js"
+git -C "$REPO_DIR" rev-parse HEAD > "$STAGING/BUILD_SHA"
 log "build OK ($(cat "$STAGING/BUILD_ID"))"
 
 if $BUILD_ONLY; then
@@ -190,6 +199,7 @@ fi
 
 # ── swap + restart ───────────────────────────────────────────────────────
 log "stopping $SERVICE"
+write_status starting
 svc stop
 swap_in "$STAGING" "$PREV"
 
@@ -202,9 +212,11 @@ fi
 # ── automatic rollback ───────────────────────────────────────────────────
 log "health check FAILED – rolling back to previous build"
 svc stop || true
+RESULT=4
 if [ -d "$PREV" ]; then
   swap_in "$PREV" "$FAILED"
   if start_and_check; then
+    RESULT=3
     log "rollback OK – previous build is live again; failed build kept in $FAILED"
   else
     log "service still unhealthy after rollback"
@@ -213,4 +225,4 @@ fi
 if [ -f "$LAST_GOOD" ]; then
   log "last known good commit: $(cat "$LAST_GOOD")"
 fi
-fail "deploy of $HEAD_SHA failed"
+fail "deploy of $HEAD_SHA failed" "$RESULT"

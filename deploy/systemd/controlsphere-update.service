@@ -1,0 +1,28 @@
+# A service of its own: the update restarts controlsphere.service and would end
+# itself if it ran inside of it.
+[Unit]
+Description=ControlSphere update
+Documentation=https://github.com/Timexx/ControlSphere
+
+[Service]
+Type=oneshot
+User=@USER@
+WorkingDirectory=@ROOT@
+# The order matters: a request that is gone means that the old status is gone too.
+ExecStartPre=/bin/rm -f @ROOT@/logs/update-status.json @ROOT@/logs/update-request
+ExecStart=/bin/bash @ROOT@/update-system.sh
+TimeoutStartSec=60min
+Nice=10
+SyslogIdentifier=controlsphere-update
+
+# npm, Go and Prisma keep their caches here instead of in the home directory
+CacheDirectory=controlsphere
+Environment=HOME=/var/cache/controlsphere
+Environment=PATH=@PATH@
+Environment=NEXT_TELEMETRY_DISABLED=1
+
+# No NoNewPrivileges: deploy.sh needs sudo to restart controlsphere.service
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=@ROOT@

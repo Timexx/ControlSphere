@@ -13,7 +13,7 @@ export interface UpdateCheck {
   dismissed: boolean
   unpublished?: boolean
   failed?: boolean
-  updateStatus?: { phase: string; message?: string } | null
+  updateStatus?: { phase: string; code?: string; message?: string } | null
 }
 
 export const UPDATE_STEPS = ['load', 'build', 'restart'] as const
@@ -22,11 +22,10 @@ export type UpdateStep = (typeof UPDATE_STEPS)[number]
 export type Progress =
   | { state: 'running'; step: UpdateStep; reachable: boolean }
   | { state: 'done' }
-  | { state: 'failed'; detail: string | null }
+  | { state: 'failed'; code: string | null; detail: string | null }
 
-/** Phases written by update-system.sh */
+/** Phases written by update-system.sh and deploy.sh */
 const STEP_OF_PHASE: Record<string, UpdateStep> = {
-  stopping: 'load',
   pulling: 'load',
   building_agents: 'build',
   building: 'build',
@@ -43,7 +42,7 @@ export function nextProgress(current: Progress, answer: UpdateCheck | null, star
 
   const status = answer.updateStatus
   if (status?.phase === 'completed') return { state: 'done' }
-  if (status?.phase === 'failed') return { state: 'failed', detail: status.message || null }
+  if (status?.phase === 'failed') return { state: 'failed', code: status.code || null, detail: status.message || null }
   // Without a status file the new version tells
   if (startSha && answer.currentSha !== startSha) return { state: 'done' }
   const step = (status && STEP_OF_PHASE[status.phase]) || current.step

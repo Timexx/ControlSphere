@@ -84,14 +84,10 @@ export function useServerUpdate() {
   }, [progress])
 
   /** Null if it has started. The password was confirmed before. */
-  const start = useCallback(async (discardLocal: boolean): Promise<StartError | null> => {
+  const start = useCallback(async (): Promise<StartError | null> => {
     const next: Started = { sha: data?.currentSha ?? null, at: Date.now() }
     try {
-      const res = await fetch('/api/admin/server-update/execute', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ discardLocal }),
-      })
+      const res = await fetch('/api/admin/server-update/execute', { method: 'POST' })
       if (!res.ok) {
         const body: { code?: unknown; fixCommand?: unknown } | null = await res.json().catch(() => null)
         return {

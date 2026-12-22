@@ -21,7 +21,7 @@ if [ -f "$SCRIPT_DIR/scripts/log-helper.sh" ]; then
 fi
 
 echo -e "${GREEN}============================================${NC}"
-echo -e "${GREEN}  MaintainerWeb Server Setup${NC}"
+echo -e "${GREEN}  ControlSphere Server Setup${NC}"
 echo -e "${GREEN}============================================${NC}"
 echo ""
 
@@ -223,10 +223,11 @@ install_nodejs() {
 }
 
 # Install Go automatically
+GO_VERSION=1.24.4
 install_go() {
     local os=$(detect_os)
     echo -e "${BLUE}Detected OS: ${os}${NC}"
-    echo -e "${YELLOW}Installing Go 1.21+...${NC}"
+    echo -e "${YELLOW}Installing Go ${GO_VERSION}...${NC}"
     
     case $os in
         macos)
@@ -237,9 +238,9 @@ install_go() {
                 echo -e "${YELLOW}Downloading Go for macOS...${NC}"
                 local arch=$(uname -m)
                 if [ "$arch" = "arm64" ]; then
-                    GO_TARBALL="go1.21.6.darwin-arm64.tar.gz"
+                    GO_TARBALL="go${GO_VERSION}.darwin-arm64.tar.gz"
                 else
-                    GO_TARBALL="go1.21.6.darwin-amd64.tar.gz"
+                    GO_TARBALL="go${GO_VERSION}.darwin-amd64.tar.gz"
                 fi
                 curl -L "https://go.dev/dl/$GO_TARBALL" -o "/tmp/$GO_TARBALL"
                 sudo tar -C /usr/local -xzf "/tmp/$GO_TARBALL"
@@ -260,9 +261,9 @@ install_go() {
             # Download and install
             local arch=$(dpkg --print-architecture)
             if [ "$arch" = "arm64" ]; then
-                GO_TARBALL="go1.21.6.linux-arm64.tar.gz"
+                GO_TARBALL="go${GO_VERSION}.linux-arm64.tar.gz"
             else
-                GO_TARBALL="go1.21.6.linux-amd64.tar.gz"
+                GO_TARBALL="go${GO_VERSION}.linux-amd64.tar.gz"
             fi
             curl -L "https://go.dev/dl/$GO_TARBALL" -o "/tmp/$GO_TARBALL"
             sudo tar -C /usr/local -xzf "/tmp/$GO_TARBALL"
@@ -280,9 +281,9 @@ install_go() {
             # Download and install
             local arch=$(uname -m)
             if [ "$arch" = "aarch64" ]; then
-                GO_TARBALL="go1.21.6.linux-arm64.tar.gz"
+                GO_TARBALL="go${GO_VERSION}.linux-arm64.tar.gz"
             else
-                GO_TARBALL="go1.21.6.linux-amd64.tar.gz"
+                GO_TARBALL="go${GO_VERSION}.linux-amd64.tar.gz"
             fi
             curl -L "https://go.dev/dl/$GO_TARBALL" -o "/tmp/$GO_TARBALL"
             sudo tar -C /usr/local -xzf "/tmp/$GO_TARBALL"
@@ -298,7 +299,7 @@ install_go() {
             sudo apk add --update go
             ;;
         *)
-            echo -e "${RED}Unknown operating system. Please install Go 1.21+ manually:${NC}"
+            echo -e "${RED}Unknown operating system. Please install Go ${GO_VERSION} manually:${NC}"
             echo -e "${YELLOW}  https://go.dev/doc/install${NC}"
             return 1
             ;;
@@ -351,7 +352,7 @@ fi
 echo -e "${GREEN}npm $(npm --version) found ✓${NC}"
 echo ""
 
-cd "$(dirname "$0")/server"
+cd "$SCRIPT_DIR/server"
 
 # ── PostgreSQL + .env auto-setup ───────────────────────────────────────────
 # Check if .env already has a DATABASE_URL configured
@@ -424,7 +425,7 @@ RETRY_COUNT=0
 while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
     echo -e "${YELLOW}Attempt $((RETRY_COUNT + 1)) of $MAX_RETRIES...${NC}"
     
-    if npm install --loglevel=error; then
+    if npm ci --include=dev --loglevel=error; then
         echo -e "${GREEN}Dependencies installed successfully!${NC}"
         break
     else
@@ -439,7 +440,7 @@ while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
             echo -e "${YELLOW}Try running manually:${NC}"
             echo -e "  cd server"
             echo -e "  npm cache clean --force"
-            echo -e "  npm install --legacy-peer-deps"
+            echo -e "  npm ci --include=dev"
             exit 1
         fi
     fi
@@ -486,30 +487,24 @@ fi
 
 echo ""
 echo -e "${GREEN}Building production server...${NC}"
-# Resolve the repo root (one level above server/)
-REPO_DIR="$(dirname "$(realpath "$0")")"
 # Git 2.35.2+ rejects repos owned by a different user (e.g. root running on a
 # user-owned repo). Allow it temporarily so rev-parse works inside the build.
-git config --global --add safe.directory "$REPO_DIR" 2>/dev/null || true
+git config --global --add safe.directory "$SCRIPT_DIR" 2>/dev/null || true
 export BUILD_SHA
-BUILD_SHA=$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo '')
+BUILD_SHA=$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null || echo '')
 npm run build
+[ -n "$BUILD_SHA" ] && git -C "$SCRIPT_DIR" rev-parse HEAD > .next/BUILD_SHA
+
+echo -e "${GREEN}Building agent binaries...${NC}"
+bash scripts/build-agents-if-needed.sh || \
+    echo -e "${YELLOW}No agent binaries: machines cannot be added until this build works.${NC}"
 
 # ── Create system service (systemd / launchd) ──────────────────────────────
 echo ""
 echo -e "${BLUE}Setting up system service...${NC}"
 
-# Determine the user who should run the service (not root)
-if [ "$SUDO_USER" ]; then
-    SERVICE_USER="$SUDO_USER"
-else
-    SERVICE_USER="$(whoami)"
-fi
-
-# Get absolute paths (we're already in the server/ directory from line 249)
 SERVER_DIR="$(pwd)"
 NPM_PATH="$(which npm)"
-NODE_PATH="$(which node)"
 
 # Detect OS and server IP
 OS_TYPE=$(detect_os)
@@ -572,71 +567,23 @@ EOF
     
 else
     # ── Linux: systemd service ──────────────────────────────────────────────
-    sudo tee /etc/systemd/system/controlsphere.service > /dev/null <<EOF
-[Unit]
-Description=ControlSphere Server
-Documentation=https://github.com/timexx/controlsphere
-After=network-online.target postgresql.service
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=$SERVICE_USER
-WorkingDirectory=$SERVER_DIR
-Environment="NODE_ENV=production"
-Environment="HOSTNAME=0.0.0.0"
-Environment="PORT=3000"
-ExecStart=$NPM_PATH start
-Restart=always
-RestartSec=10
-StandardOutput=journal
-StandardError=journal
-SyslogIdentifier=controlsphere
-
-# Security hardening
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=$(dirname "$SERVER_DIR")
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-    sudo systemctl daemon-reload
-    sudo systemctl enable controlsphere.service
-    sudo systemctl start controlsphere.service
-    sleep 2
-
-    if sudo systemctl is-active --quiet controlsphere.service; then
-        echo -e "${GREEN}Service started successfully ✓${NC}"
-    else
-        echo -e "${YELLOW}Service may still be starting... Check status with:${NC}"
-        echo -e "  sudo systemctl status controlsphere"
+    # With sudo, everything above was written by root; the service and later
+    # updates run as the owner of the directory.
+    if [ "$(id -u)" = 0 ] && [ -n "$SUDO_USER" ]; then
+        chown -R "$SUDO_USER:$(id -gn "$SUDO_USER")" "$SCRIPT_DIR"
     fi
-
-    # ── Sudoers: allow service user to manage controlsphere without a password ──
-    # Required so the in-app update function can restart the server after building
-    # (update runs detached without a TTY, so interactive sudo would always fail)
-    SUDOERS_FILE="/etc/sudoers.d/controlsphere"
-    SYSTEMCTL_PATH="$(which systemctl 2>/dev/null || echo /usr/bin/systemctl)"
-    sudo tee "$SUDOERS_FILE" > /dev/null <<EOF
-# ControlSphere: passwordless service management for $SERVICE_USER
-# Required for the web-triggered update function (runs without a TTY)
-$SERVICE_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL_PATH daemon-reload
-$SERVICE_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL_PATH start controlsphere.service
-$SERVICE_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL_PATH stop controlsphere.service
-$SERVICE_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL_PATH restart controlsphere.service
-$SERVICE_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL_PATH is-active controlsphere.service
-$SERVICE_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL_PATH list-units --type\=service
-EOF
-    sudo chmod 440 "$SUDOERS_FILE"
-    if sudo visudo -cf "$SUDOERS_FILE" > /dev/null 2>&1; then
-        echo -e "${GREEN}Passwordless service management configured ✓${NC}"
+    if command -v systemctl &> /dev/null; then
+        sudo bash "$SCRIPT_DIR/scripts/install-service.sh"
+        sleep 2
+        if systemctl is-active --quiet controlsphere.service; then
+            echo -e "${GREEN}Service started successfully ✓${NC}"
+        else
+            echo -e "${YELLOW}Service may still be starting... Check status with:${NC}"
+            echo -e "  sudo systemctl status controlsphere"
+        fi
     else
-        echo -e "${YELLOW}Warning: sudoers syntax check failed – removing file${NC}"
-        sudo rm -f "$SUDOERS_FILE"
+        echo -e "${YELLOW}systemd not found. Start the server yourself:${NC}"
+        echo -e "  cd $SERVER_DIR && npm start"
     fi
 
     SERVICE_CMD_STATUS="sudo systemctl status controlsphere"

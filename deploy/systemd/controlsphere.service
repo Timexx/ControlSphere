@@ -1,0 +1,29 @@
+[Unit]
+Description=ControlSphere Server
+Documentation=https://github.com/Timexx/ControlSphere
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@ROOT@/server
+Environment=NODE_ENV=production
+Environment=HOSTNAME=0.0.0.0
+Environment=PORT=3000
+Environment=PATH=@PATH@
+ExecStart=@NPM@ start
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=controlsphere
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=@ROOT@
+
+[Install]
+WantedBy=multi-user.target

@@ -2,7 +2,7 @@
 
 import { useState } from 'react'
 import { useFormatter, useTranslations } from 'next-intl'
-import { AlertTriangle, Database, Download, RefreshCw, Server, WifiOff } from 'lucide-react'
+import { Database, Download, RefreshCw, Server, WifiOff } from 'lucide-react'
 import { useStepUp } from '@/components/StepUpProvider'
 import Button from '@/components/ui/Button'
 import Card from '@/components/ui/Card'
@@ -17,7 +17,7 @@ import UpdateProgress from './UpdateProgress'
 import { useServerUpdate, type StartError } from './useServerUpdate'
 
 const REPOSITORY = 'https://github.com/Timexx/ControlSphere'
-const ERRORS = ['step_up_required', 'unpublished', 'check_failed', 'read_only', 'offline'] as const
+const ERRORS = ['step_up_required', 'unpublished', 'check_failed', 'not_supported', 'setup_needed', 'read_only', 'not_started', 'offline'] as const
 
 export default function ServerUpdate() {
   const t = useTranslations('serverUpdate')
@@ -43,7 +43,6 @@ export default function ServerUpdate() {
   }
 
   const situation = situationOf(data)
-  const discard = situation === 'unpublished'
   const ago = format.relativeTime(new Date(data.checkedAt), new Date())
   const detail = situation === 'available' && data.aheadBy > 0 ? t('detail.changes', { count: data.aheadBy })
     : situation === 'available' || situation === 'current' ? t('detail.checked', { ago })
@@ -53,19 +52,16 @@ export default function ServerUpdate() {
     const confirmed = await confirm({
       title: t('confirm.title'),
       facts: [
-        ...(discard ? [{ icon: AlertTriangle, text: t('confirm.discard') }] : []),
         { icon: WifiOff, text: t('confirm.restart') },
         { icon: Server, text: t('confirm.agents') },
         { icon: Database, text: t('confirm.database') },
       ],
-      confirmLabel: t(discard ? 'confirm.submitDiscard' : 'confirm.submit'),
-      danger: discard,
-      requireText: discard ? t('confirm.discardWord') : undefined,
+      confirmLabel: t('confirm.submit'),
     })
     if (!confirmed) return
     setError(null)
     setStarting(true)
-    setError(await update.start(discard))
+    setError(await update.start())
     setStarting(false)
   }
 
@@ -74,11 +70,6 @@ export default function ServerUpdate() {
     else toast(t('dismissFailed'), { tone: 'crit' })
   }
 
-  const startButton = (
-    <Button variant={discard ? 'secondary' : 'primary'} icon={Download} busy={starting} onClick={start}>
-      {t(discard ? 'startAnyway' : 'start')}
-    </Button>
-  )
   const errorCode = error && (ERRORS.find((code) => code === error.code) ?? 'unknown')
 
   return (
@@ -86,7 +77,9 @@ export default function ServerUpdate() {
       <PageHeading title={t(`title.${situation}`)} detail={detail} />
 
       <div className="mb-5 flex flex-wrap gap-2">
-        {situation === 'available' && startButton}
+        {situation === 'available' && (
+          <Button variant="primary" icon={Download} busy={starting} onClick={start}>{t('start')}</Button>
+        )}
         <Button icon={RefreshCw} busy={checking} onClick={() => void update.load(true)}>{t('checkNow')}</Button>
         {situation === 'available' && !data.dismissed && <Button variant="ghost" onClick={dismiss}>{t('dismiss')}</Button>}
       </div>
@@ -97,11 +90,8 @@ export default function ServerUpdate() {
       {error?.fixCommand && <div className="mb-3.5"><CodeBlock text={error.fixCommand} label={t('fixCommand')} /></div>}
 
       <div className="grid items-start gap-3.5 page-lg:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)]">
-        {discard ? (
-          <Card>
-            <p className="mb-3 text-body">{t('unpublishedText')}</p>
-            {startButton}
-          </Card>
+        {situation === 'unpublished' ? (
+          <Card><p className="text-body">{t('unpublishedText')}</p></Card>
         ) : data.commits.length > 0 && (
           <Card title={t('changes')}>
             <RowList>
