@@ -1,34 +1,12 @@
 import type { Metadata } from 'next'
 import { cookies, headers } from 'next/headers'
 import { NextIntlClientProvider } from 'next-intl'
+import { GeistMono } from 'geist/font/mono'
+import { GeistSans } from 'geist/font/sans'
 import './globals.css'
 import { decrypt } from '@/lib/auth'
 import { resolveLocale, defaultLocale } from '@/i18n'
-
-// Use local fonts to avoid network issues
-const inter = {
-  className: '',
-  variable: '--font-inter',
-  style: {
-    fontFamily: 'Inter, system-ui, -apple-system, sans-serif'
-  }
-}
-
-const orbitron = {
-  className: '',
-  variable: '--font-orbitron',
-  style: {
-    fontFamily: 'Orbitron, system-ui, -apple-system, sans-serif'
-  }
-}
-
-const jetbrainsMono = {
-  className: '',
-  variable: '--font-jetbrains',
-  style: {
-    fontFamily: 'JetBrains Mono, ui-monospace, SFMono-Regular, Menlo, monospace'
-  }
-}
+import { parseTheme, THEME_COOKIE } from '@/theme/theme'
 
 export const metadata: Metadata = {
   title: 'ControlSphere',
@@ -71,6 +49,7 @@ export default async function RootLayout({
   children: React.ReactNode
 }) {
   const locale = await resolveRequestLocale()
+  const theme = parseTheme((await cookies()).get(THEME_COOKIE)?.value)
   
   // Safely load messages, fallback to default if not found
   let messages: any = {}
@@ -81,8 +60,9 @@ export default async function RootLayout({
   }
 
   return (
-    <html lang={locale}>
-      <body className={`${inter.variable} ${orbitron.variable} ${jetbrainsMono.variable}`}>
+    // The theme can change without a reload, so the attribute may differ from the first render
+    <html lang={locale} data-theme={theme} className={`${GeistSans.variable} ${GeistMono.variable}`} suppressHydrationWarning>
+      <body>
         <NextIntlClientProvider locale={locale} messages={messages}>
           {children}
         </NextIntlClientProvider>

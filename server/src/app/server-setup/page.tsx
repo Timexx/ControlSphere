@@ -51,7 +51,7 @@ export default function ServerSetupPage() {
   const isValid = /^https?:\/\/.+/.test(serverUrl.trim())
 
   return (
-    <div className="min-h-screen relative bg-[#050505] text-[#E0E0E0] overflow-hidden">
+    <div data-theme="dark" className="min-h-screen relative bg-[#050505] text-[#E0E0E0] overflow-hidden">
       <BackgroundLayers />
       <ParticleBackground />
 

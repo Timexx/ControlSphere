@@ -1,5 +1,15 @@
-import { type ClassValue, clsx } from "clsx"
-import { twMerge } from "tailwind-merge"
+import { type ClassValue, clsx } from 'clsx'
+import { extendTailwindMerge } from 'tailwind-merge'
+
+// Names from tailwind.config.ts; otherwise text-body counts as a colour and is dropped next to text-ink
+const twMerge = extendTailwindMerge({
+  extend: {
+    classGroups: {
+      'font-size': [{ text: ['statement', 'statement-sm', 'title', 'section', 'body', 'side', 'code'] }],
+      rounded: [{ rounded: ['control', 'card'] }],
+    },
+  },
+})
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))

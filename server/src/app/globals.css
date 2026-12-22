@@ -1,63 +1,68 @@
+@import '@xterm/xterm/css/xterm.css';
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
 @layer base {
-  :root {
-    --background: 0 0% 3%;
-    --foreground: 210 10% 92%;
-    --surface: #0a0f14;
-    --text-primary: #e0e0e0;
-    --text-muted: #566b78;
-    --font-body: var(--font-inter);
-    --font-display: var(--font-orbitron);
-    --font-code: var(--font-jetbrains);
-  }
-
-  .dark {
-    --background: 222.2 84% 4.9%;
-    --foreground: 210 40% 98%;
-  }
-}
-
-@layer base {
   * {
-    @apply border-slate-800;
+    border-color: var(--edge);
   }
   body {
-    font-family: var(--font-body), 'Inter', system-ui, -apple-system, sans-serif;
-    @apply bg-[#050505] text-[#e0e0e0];
+    @apply bg-bg font-sans text-body text-ink antialiased;
+  }
+  :focus-visible {
+    outline: 2px solid var(--foc);
+    outline-offset: 2px;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    ::before,
+    ::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
   }
 }
 
+/* Pages that still have the old design (removed with the last one, UI-13) */
 .font-display {
-  font-family: var(--font-display), var(--font-body), 'Inter', system-ui, sans-serif;
   letter-spacing: 0.04em;
 }
 
 code,
-pre,
-.font-mono {
-  font-family: var(--font-code), 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+pre {
+  @apply font-mono;
 }
 
-/* Custom scrollbar */
-::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--mf) transparent;
 }
 
-::-webkit-scrollbar-track {
-  @apply bg-slate-900/80;
+/* The terminal floats: its shadow falls towards the app */
+:root {
+  --dock-shadow: rgba(18, 22, 34, 0.42);
+  --dock-line: transparent;
 }
-
-::-webkit-scrollbar-thumb {
-  @apply bg-slate-700 rounded-full;
+[data-theme='dark'] {
+  --dock-shadow: rgba(0, 0, 0, 0.85);
+  --dock-line: rgba(255, 255, 255, 0.16);
 }
-
-::-webkit-scrollbar-thumb:hover {
-  @apply bg-slate-500;
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    --dock-shadow: rgba(0, 0, 0, 0.85);
+    --dock-line: rgba(255, 255, 255, 0.16);
+  }
 }
-
-/* XTerm.js styles */
-@import '@xterm/xterm/css/xterm.css';
+.terminal-dock-bottom {
+  box-shadow: 0 -1px 0 var(--dock-line), 0 -10px 24px -8px var(--dock-shadow), 0 -30px 70px -12px var(--dock-shadow);
+}
+.terminal-dock-right {
+  box-shadow: -1px 0 0 var(--dock-line), -10px 0 24px -8px var(--dock-shadow), -30px 0 70px -12px var(--dock-shadow);
+}
+.terminal-dock-full {
+  box-shadow: 0 0 0 1px var(--dock-line), 0 0 60px rgba(0, 0, 0, 0.6);
+}

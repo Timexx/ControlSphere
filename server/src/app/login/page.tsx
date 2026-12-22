@@ -117,7 +117,7 @@ export default function LoginPage() {
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-[#050505] text-[#E0E0E0] flex items-center justify-center relative overflow-hidden">
+      <div data-theme="dark" className="min-h-screen bg-[#050505] text-[#E0E0E0] flex items-center justify-center relative overflow-hidden">
         <BackgroundLayers />
         <ParticleBackground />
         <div className="relative z-10 flex flex-col items-center gap-4">
@@ -139,7 +139,7 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="min-h-screen relative bg-[#050505] text-[#E0E0E0] overflow-hidden">
+    <div data-theme="dark" className="min-h-screen relative bg-[#050505] text-[#E0E0E0] overflow-hidden">
       <BackgroundLayers />
       <ParticleBackground />
 
