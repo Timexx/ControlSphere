@@ -656,16 +656,7 @@ func runAgent() {
 		return
 	}
 
-	log.Printf("runAgent: serverURL=%s, secretKey=%s..., platform=%s",
-		config.ServerURL,
-		func() string {
-			if len(config.SecretKey) >= 8 {
-				return config.SecretKey[:8]
-			}
-			return "(empty)"
-		}(),
-		runtime.GOOS,
-	)
+	log.Printf("runAgent: serverURL=%s, secretKeySet=%t, platform=%s", config.ServerURL, config.SecretKey != "", runtime.GOOS)
 
 	agent := &Agent{
 		config:            config,
@@ -794,7 +785,7 @@ func normalizeSecretKey(key string) string {
 	hash := sha256.Sum256([]byte(key))
 	normalized := fmt.Sprintf("%x", hash)
 	
-	log.Printf("✓ Secret key normalized: %s... (64 hex chars)", normalized[:16])
+	log.Println("✓ Secret key normalized")
 	return normalized
 }
 
@@ -951,16 +942,11 @@ func (a *Agent) handleMessage(msg Message) {
 			return
 		}
 
-		// DEBUG: Log what we received
-		log.Printf("🔍 DEBUG execute_command: sessionId=%s, payload=%s, nonce=%s",
-			short(secureData.SessionID), string(secureData.Payload), short(secureData.Nonce))
 
 		// Verify HMAC signature
 		payload, err := a.verifyHMAC(secureData, "execute_command")
 		if err != nil {
 			log.Printf("⚠️ HMAC verification failed for execute_command: %v", err)
-			log.Printf("🔍 DEBUG: Expected to reconstruct: type=execute_command, sessionId=%s, machineId=%s, payload=%s, nonce=%s, timestamp=%s",
-				secureData.SessionID, secureData.MachineID, string(secureData.Payload), secureData.Nonce, secureData.Timestamp)
 			return
 		}
 
@@ -1033,16 +1019,11 @@ func (a *Agent) handleMessage(msg Message) {
 			return
 		}
 
-		// DEBUG: Log what we received
-		log.Printf("🔍 DEBUG terminal_stdin: sessionId=%s, payload=%s, nonce=%s", 
-			short(secureData.SessionID), string(secureData.Payload), short(secureData.Nonce))
 
 		// Server signs stdin envelopes with the logical type "terminal_input"
 		payload, err := a.verifyHMAC(secureData, "terminal_input")
 		if err != nil {
 			log.Printf("⚠️ HMAC verification failed for terminal_input: %v", err)
-			log.Printf("🔍 DEBUG: Expected to reconstruct: type=terminal_input, sessionId=%s, machineId=%s, payload=%s, nonce=%s, timestamp=%s",
-				secureData.SessionID, secureData.MachineID, string(secureData.Payload), secureData.Nonce, secureData.Timestamp)
 			return
 		}
 
@@ -1079,16 +1060,11 @@ func (a *Agent) handleMessage(msg Message) {
 			return
 		}
 
-		// DEBUG: Log what we received
-		log.Printf("🔍 DEBUG terminal_resize: sessionId=%s, payload=%s, nonce=%s", 
-			short(secureData.SessionID), string(secureData.Payload), short(secureData.Nonce))
 
 		// Verify HMAC signature
 		payload, err := a.verifyHMAC(secureData, "terminal_resize")
 		if err != nil {
 			log.Printf("⚠️ HMAC verification failed for terminal_resize: %v", err)
-			log.Printf("🔍 DEBUG: Expected to reconstruct: type=terminal_resize, sessionId=%s, machineId=%s, payload=%s, nonce=%s, timestamp=%s",
-				secureData.SessionID, secureData.MachineID, string(secureData.Payload), secureData.Nonce, secureData.Timestamp)
 			return
 		}
 
@@ -1188,7 +1164,7 @@ func (a *Agent) runPackageScan() {
 }
 
 func (a *Agent) executeCommand(data ExecuteCommandData) {
-	log.Printf("Executing command: %s (id: %s)", data.Command, data.CommandID)
+	log.Printf("Executing command (id: %s, %d bytes)", data.CommandID, len(data.Command))
 
 	a.emitAudit(AuditEvent{
 		Action:    "COMMAND_START",
@@ -1214,7 +1190,7 @@ func (a *Agent) executeCommand(data ExecuteCommandData) {
 			"init 0":            "shutdown /s /t 0",
 		}
 		if mapped, ok := cmdMapping[strings.TrimSpace(actualCommand)]; ok {
-			log.Printf("Translated Linux command '%s' -> Windows command '%s'", actualCommand, mapped)
+			log.Printf("Translated Linux command to its Windows equivalent (id: %s)", data.CommandID)
 			actualCommand = mapped
 		}
 	}
@@ -1371,8 +1347,6 @@ func (a *Agent) spawnShell(data SpawnShellData) {
 			}
 
 			if n > 0 {
-				log.Printf("Terminal output (%d bytes) for session %s: %q", n, data.SessionID, string(buf[:n]))
-
 				msg := TerminalOutputMessage{
 					Type:      "terminal_output",
 					SessionID: data.SessionID,
@@ -1389,8 +1363,6 @@ func (a *Agent) spawnShell(data SpawnShellData) {
 }
 
 func (a *Agent) terminalStdin(data TerminalStdinData) {
-	log.Printf("Terminal stdin for session %s: %q", data.SessionID, data.Data)
-
 	term, ok := a.terminals[data.SessionID]
 	if !ok {
 		log.Printf("Terminal session not found: %s (available: %v)", data.SessionID, a.getTerminalSessions())
