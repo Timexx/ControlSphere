@@ -13,7 +13,7 @@ COPY server/package.json server/package-lock.json* ./
 RUN npm ci
 
 # ── Stage 2: Build Agent Binaries (Go cross-compilation) ───────────────────
-FROM golang:1.21-alpine AS agent-builder
+FROM golang:1.24-alpine AS agent-builder
 WORKDIR /src
 
 # Copy agent source from parent directory

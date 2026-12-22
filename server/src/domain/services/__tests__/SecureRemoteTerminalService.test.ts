@@ -343,7 +343,7 @@ describe('SecureRemoteTerminalService', () => {
           { data: 'original' },
           agentSecret
         )
-        message.data.payload = { data: 'modified' }
+        message.data.payload = JSON.stringify({ data: 'modified' })
 
         const result = await service.validateSecureMessage(
           message,

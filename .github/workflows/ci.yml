@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main, sanierung]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    name: Server
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20  # same major as server/Dockerfile
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+
+      - run: npm ci
+
+      - run: npx prisma generate
+
+      - name: Type check
+        run: npx tsc --noEmit
+
+      # Includes the translation check (src/messages/__tests__)
+      - name: Tests
+        run: npx vitest run
+
+      - name: Build
+        run: npm run build
+        env:
+          # Dummy value as in server/Dockerfile; nothing connects to it
+          DATABASE_URL: postgresql://build:build@localhost:5432/build?schema=public
+          NEXT_TELEMETRY_DISABLED: 1
+
+  agent:
+    name: Agent
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: agent
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: 1.24.x  # same as server/Dockerfile and setup-server.sh
+          cache-dependency-path: agent/go.sum
+
+      - name: Vet (linux)
+        run: go vet ./...
+        env:
+          GOOS: linux
+
+      - name: Vet (windows)
+        run: go vet ./...
+        env:
+          GOOS: windows
+
+      - name: Tests
+        run: go test -race ./...
+
+  scripts:
+    name: Scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Syntax check
+        run: git ls-files -z '*.sh' | xargs -0 -r -n1 bash -n
+
+      # shellcheck is preinstalled on ubuntu runners
+      - name: ShellCheck (errors only)
+        run: git ls-files -z '*.sh' | xargs -0 -r shellcheck --severity=error

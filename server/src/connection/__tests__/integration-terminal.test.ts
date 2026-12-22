@@ -236,7 +236,8 @@ describe('Terminal Session Integration', () => {
     const token2 = await terminalService.issueSessionToken(userId, 'machine2')
 
     // List active sessions
-    const sessions = await terminalService.getActiveSessions(userId)
+    const sessions = (await terminalService.getActiveSessions())
+      .filter(s => s.userId === userId)
 
     expect(sessions.length).toBeGreaterThanOrEqual(2)
     expect(sessions.map(s => s.sessionId)).toContain(token1.sessionId)
