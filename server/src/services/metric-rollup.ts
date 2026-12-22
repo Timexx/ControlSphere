@@ -10,6 +10,10 @@ export const RESOLUTIONS = [
   { minutes: 1440, keepDays: null },
 ] as const
 
+/** Readings older than this are only kept condensed. */
+export const READING_DAYS = 7
+const BATCH = 5000
+
 /** Not while everything reconnects after a start */
 const FIRST_RUN_MS = MINUTE_MS
 const INTERVAL_MS = 5 * MINUTE_MS
@@ -52,8 +56,10 @@ export class MetricRollup {
       for (const { minutes, keepDays } of RESOLUTIONS) {
         const oldest = keepDays === null ? 0 : now - keepDays * DAY_MS
         await this.condense(minutes, oldest, now)
-        if (keepDays !== null && !this.stopped) await this.dropRollups(minutes, new Date(oldest))
+        if (this.stopped) return // nothing may be dropped before it is condensed
+        if (keepDays !== null) await this.dropRollups(minutes, new Date(oldest))
       }
+      await this.dropReadings(new Date(now - READING_DAYS * DAY_MS))
     } finally {
       this.running = false
     }
@@ -131,5 +137,23 @@ export class MetricRollup {
     return this.prisma.$executeRaw`
       DELETE FROM "MetricRollup"
       WHERE resolution = ${minutes}::int AND "bucketStart" < ${before}::timestamptz AT TIME ZONE 'UTC'`
+  }
+
+  /** The newest reading of a machine stays, or an offline machine would lose its last values. */
+  private async dropReadings(before: Date): Promise<void> {
+    const machines = await this.prisma.machine.findMany({ select: { id: true } })
+    for (const { id } of machines) {
+      let count = BATCH
+      while (count === BATCH && !this.stopped) {
+        count = await this.prisma.$executeRaw`
+          DELETE FROM "Metric" WHERE id IN (
+            SELECT id FROM "Metric"
+            WHERE "machineId" = ${id}
+              AND "timestamp" < ${before}::timestamptz AT TIME ZONE 'UTC'
+              AND "timestamp" < (SELECT max("timestamp") FROM "Metric" WHERE "machineId" = ${id})
+            ORDER BY "timestamp" LIMIT ${BATCH})`
+        if (count === BATCH) await new Promise((resolve) => setTimeout(resolve, this.pauseMs))
+      }
+    }
   }
 }

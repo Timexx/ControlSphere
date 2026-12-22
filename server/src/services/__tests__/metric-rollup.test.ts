@@ -12,12 +12,14 @@ function setup(last: Record<number, string>, first: string | null = null) {
   const queryRaw = vi.fn(async (strings: TemplateStringsArray, minutes?: number) =>
     strings.join('').includes('"MetricRollup"') ? toRow(last[minutes!]) : toRow(first))
   const executeRaw = vi.fn(async (_sql: TemplateStringsArray, ..._values: unknown[]) => 1)
-  const rollup = new MetricRollup({ $queryRaw: queryRaw, $executeRaw: executeRaw } as any, 0)
+  const machine = { findMany: vi.fn(async () => [{ id: 'm1' }]) }
+  const rollup = new MetricRollup({ $queryRaw: queryRaw, $executeRaw: executeRaw, machine } as any, 0)
   const windows = (minutes: number) => executeRaw.mock.calls
     .filter((call) => sql(call).includes('INSERT') && call[1] === minutes)
     .map((call) => call.slice(3).map((date) => (date as Date).toISOString().slice(0, 16)))
-  const deletes = () => executeRaw.mock.calls.filter((call) => sql(call).includes('DELETE')).map((call) => call.slice(1))
-  return { rollup, executeRaw, windows, deletes }
+  const deletes = () => executeRaw.mock.calls.filter((call) => sql(call).includes('DELETE FROM "MetricRollup"')).map((call) => call.slice(1))
+  const readings = () => executeRaw.mock.calls.filter((call) => sql(call).includes('DELETE FROM "Metric" ')).map((call) => call.slice(1))
+  return { rollup, executeRaw, windows, deletes, readings }
 }
 
 beforeEach(() => {
@@ -65,6 +67,26 @@ describe('MetricRollup', () => {
     const { rollup, deletes } = setup({ 5: '2026-12-22T10:00:00Z', 60: '2026-12-22T09:00:00Z', 1440: '2026-12-21T00:00:00Z' })
     await rollup.run(NOW)
     expect(deletes()).toEqual([[5, new Date(NOW - 30 * DAY)], [60, new Date(NOW - 92 * DAY)]])
+  })
+
+  it('drops readings after a week in batches', async () => {
+    const { rollup, executeRaw, readings } = setup({ 5: '2026-12-22T10:00:00Z', 60: '2026-12-22T09:00:00Z', 1440: '2026-12-21T00:00:00Z' })
+    executeRaw.mockResolvedValueOnce(1).mockResolvedValueOnce(1).mockResolvedValueOnce(5000).mockResolvedValueOnce(12)
+    await rollup.run(NOW)
+    expect(readings()).toHaveLength(2)
+    expect(readings()[0]).toEqual(['m1', new Date(NOW - 7 * DAY), 'm1', 5000])
+  })
+
+  it.each([['an error', false], ['a stop', true]])('never drops readings after %s', async (_name, stop) => {
+    const { rollup, executeRaw, readings } = setup({ 1440: '2026-12-20T00:00:00Z' }, '2026-12-22T09:00:00Z')
+    executeRaw.mockImplementation(async (strings) => {
+      if (!strings.join('').includes('INSERT')) return 0
+      if (!stop) throw new Error('down')
+      rollup.stop()
+      return 1
+    })
+    await rollup.run(NOW).catch(() => {})
+    expect(readings()).toEqual([])
   })
 
   it('never runs twice at the same time and stops between two days', async () => {
