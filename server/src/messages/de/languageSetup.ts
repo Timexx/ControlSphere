@@ -1,31 +1,17 @@
 const languageSetup = {
-  eyebrow: 'Sprachwahl',
-  title: 'Bevorzugte Sprache auswählen',
-  subtitle: 'Wähle deine Sprache für ControlSphere. Diese Einstellung gilt für alle Geräte und Logins.',
-  errors: {
-    saveFailed: 'Sprache konnte nicht aktualisiert werden.',
-  },
+  title: 'Wähle deine Sprache.',
+  intro: 'Sie gilt für dein Konto auf allen Geräten.',
   languages: {
-    de: {
-      tagline: 'Deutsche Oberfläche',
-      title: 'Deutsch',
-      description: 'Klar strukturierte deutsche Oberfläche für Teams im DACH-Raum.',
-      flag: '🇩🇪',
-    },
-    en: {
-      tagline: 'Englische Oberfläche',
-      title: 'English',
-      description: 'Englische UI für globale Teams und gemeinsame Operationen.',
-      flag: '🇺🇸',
-    },
+    de: 'Deutsch',
+    en: 'English',
   },
-  cta: {
-    active: 'Aktive Sprache',
-    switch: 'Sprache wechseln',
-    select: 'Sprache verwenden',
+  current: 'Gerade angezeigt',
+  saving: 'Sprache wird gespeichert',
+  later: 'Du kannst die Sprache später ändern.',
+  errors: {
+    saveFailed: 'Die Sprache wurde nicht gespeichert. Bitte versuch es noch einmal.',
+    unreachable: 'Der Server ist nicht erreichbar. Bitte versuch es gleich noch einmal.',
   },
-  saving: 'Einstellung wird gespeichert...',
-  footnote: 'Du kannst dies später im Profil ändern.',
 }
 
 export default languageSetup

@@ -1,48 +1,28 @@
 const login = {
-  loading: {
-    title: 'Initialisierung',
-    subtitle: 'System-Handshake läuft...',
-  },
+  loading: 'Wird geladen',
+  title: 'Melde dich an.',
+  setupTitle: 'Richte deinen Zugang ein.',
+  setupIntro: 'Das erste Konto darf alles verwalten.',
+  username: 'Benutzername',
+  password: 'Passwort',
+  confirmPassword: 'Passwort wiederholen',
+  passwordHint: 'Mindestens {min} Zeichen',
+  showPassword: 'Passwort anzeigen',
+  hidePassword: 'Passwort verbergen',
+  submit: 'Anmelden',
+  submitSetup: 'Zugang anlegen',
   errors: {
-    statusCheck: 'Systemstatus konnte nicht geprüft werden',
-    passwordMismatch: 'Passwörter stimmen nicht überein',
-    setupFailed: 'Setup fehlgeschlagen',
-    loginFailed: 'Anmeldung fehlgeschlagen',
-    tooManyAttempts: 'Zu viele Versuche. Bitte in {seconds} Sekunden erneut versuchen.',
-  },
-  titles: {
-    primary: {
-      login: 'Anmelden',
-      setup: 'Erstkonfiguration',
-    },
-    form: {
-      login: 'Anmelden',
-      setup: 'Benutzer erstellen',
-    },
-  },
-  subtitles: {
-    login: 'Gib deine Zugangsdaten ein.',
-    setup: 'Erstelle einen Benutzer für das System.',
-  },
-  labels: {
-    username: 'Benutzername',
-    password: 'Passwort',
-    confirmPassword: 'Passwort bestätigen',
-  },
-  placeholders: {
-    username: 'Benutzername',
-    password: '••••••••',
-    confirmPassword: 'Passwort bestätigen',
-  },
-  buttons: {
-    submitting: {
-      login: 'Anmeldung...',
-      setup: 'Zugang wird erstellt...',
-    },
-    submit: {
-      login: 'Anmelden',
-      setup: 'Zugang erstellen',
-    },
+    statusCheck: 'Der Server ist nicht erreichbar.',
+    missing: 'Bitte fülle alle Felder aus.',
+    passwordMismatch: 'Die beiden Passwörter sind nicht gleich.',
+    passwordRule: 'Das Passwort braucht mindestens {min} und höchstens 128 Zeichen.',
+    wrongCredentials: 'Benutzername oder Passwort stimmen nicht.',
+    deactivated: 'Dieses Konto ist deaktiviert.',
+    tooManyAttempts: 'Zu viele Versuche. Bitte warte {seconds, plural, one {# Sekunde} other {# Sekunden}}.',
+    setupDone: 'Die Einrichtung ist schon abgeschlossen. Lade die Seite neu.',
+    loginFailed: 'Die Anmeldung hat nicht geklappt. Bitte versuch es noch einmal.',
+    setupFailed: 'Der Zugang wurde nicht angelegt. Bitte versuch es noch einmal.',
+    unreachable: 'Der Server ist nicht erreichbar. Bitte versuch es gleich noch einmal.',
   },
 }
 

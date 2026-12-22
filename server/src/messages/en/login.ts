@@ -1,48 +1,28 @@
 const login = {
-  loading: {
-    title: 'Initializing',
-    subtitle: 'System handshake in progress...',
-  },
+  loading: 'Loading',
+  title: 'Sign in.',
+  setupTitle: 'Set up your account.',
+  setupIntro: 'The first account can manage everything.',
+  username: 'Username',
+  password: 'Password',
+  confirmPassword: 'Repeat password',
+  passwordHint: 'At least {min} characters',
+  showPassword: 'Show password',
+  hidePassword: 'Hide password',
+  submit: 'Sign in',
+  submitSetup: 'Create account',
   errors: {
-    statusCheck: 'Failed to check system status',
-    passwordMismatch: 'Passwords do not match',
-    setupFailed: 'Setup failed',
-    loginFailed: 'Login failed',
-    tooManyAttempts: 'Too many attempts. Please try again in {seconds} seconds.',
-  },
-  titles: {
-    primary: {
-      login: 'Sign in',
-      setup: 'Initial setup',
-    },
-    form: {
-      login: 'Sign in',
-      setup: 'Create user',
-    },
-  },
-  subtitles: {
-    login: 'Enter your credentials.',
-    setup: 'Create an account for this system.',
-  },
-  labels: {
-    username: 'Username',
-    password: 'Password',
-    confirmPassword: 'Confirm password',
-  },
-  placeholders: {
-    username: 'Username',
-    password: '••••••••',
-    confirmPassword: 'Confirm password',
-  },
-  buttons: {
-    submitting: {
-      login: 'Signing in...',
-      setup: 'Creating account...',
-    },
-    submit: {
-      login: 'Sign in',
-      setup: 'Create account',
-    },
+    statusCheck: 'The server cannot be reached.',
+    missing: 'Please fill in all fields.',
+    passwordMismatch: 'The two passwords are not the same.',
+    passwordRule: 'The password needs at least {min} and at most 128 characters.',
+    wrongCredentials: 'Wrong username or password.',
+    deactivated: 'This account is deactivated.',
+    tooManyAttempts: 'Too many attempts. Please wait {seconds, plural, one {# second} other {# seconds}}.',
+    setupDone: 'Setup is already complete. Reload the page.',
+    loginFailed: 'Signing in did not work. Please try again.',
+    setupFailed: 'The account was not created. Please try again.',
+    unreachable: 'The server cannot be reached. Please try again in a moment.',
   },
 }
 
