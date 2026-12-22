@@ -26,12 +26,17 @@ COPY agent/ ./
 # Ensure go.sum is up to date (in case source was modified)
 RUN go mod tidy
 
-# Cross-compile for all target platforms
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/maintainer-agent-linux-amd64 -ldflags="-s -w" . && \
-    CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o bin/maintainer-agent-linux-arm64 -ldflags="-s -w" . && \
-    CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o bin/maintainer-agent-windows-amd64.exe -ldflags="-s -w" . && \
-    CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -o bin/maintainer-agent-windows-arm64.exe -ldflags="-s -w" . && \
-    cp bin/maintainer-agent-linux-amd64 bin/maintainer-agent
+# AGENT_VERSION is set by the workflow. Without it, the name follows from the
+# sources, so that a changed agent is still recognised as a newer one.
+ARG AGENT_VERSION=
+RUN set -e; mkdir -p bin; \
+    VERSION="${AGENT_VERSION:-src-$(find . -name '*.go' | sort | xargs cat | sha256sum | cut -c1-12)}"; \
+    echo "$VERSION" > bin/VERSION; go env GOVERSION > bin/GOVERSION; \
+    for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64; do \
+      os="${target%/*}"; arch="${target#*/}"; file="maintainer-agent-$os-$arch"; \
+      if [ "$os" = windows ]; then file="$file.exe"; fi; \
+      CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "-s -w -X main.Version=$VERSION" -o "bin/$file" .; \
+    done
 
 # ── Stage 3: Build Next.js app & generate Prisma client ────────────────────
 FROM node:20-slim AS builder
@@ -46,8 +51,9 @@ ENV NEXT_TELEMETRY_DISABLED=1
 # (the real URL is injected at runtime via docker-compose)
 ENV DATABASE_URL="postgresql://build:build@localhost:5432/build?schema=public"
 
-# Tell build-agents-if-needed.sh to skip (binaries built separately in agent-builder stage)
-ENV BUILDING_IN_DOCKER=true
+# Shown in the web UI and compared with GitHub
+ARG BUILD_SHA=
+ENV BUILD_SHA=$BUILD_SHA
 
 COPY --from=deps /app/node_modules ./node_modules
 COPY server/ .
@@ -84,13 +90,14 @@ COPY --from=builder /app/server.js      ./server.js
 COPY --from=builder /app/tsconfig.json  ./tsconfig.json
 COPY --from=builder /app/next.config.js ./next.config.js
 
-# Copy pre-compiled agent binaries from agent-builder stage
-COPY --from=agent-builder /src/bin/ ./public/downloads/
 
 COPY --from=builder /app/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY --from=builder /app/scripts/ ./scripts/
-RUN chmod +x /usr/local/bin/docker-entrypoint.sh && \
-    chmod +x ./scripts/*.sh 2>/dev/null || true
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh
+
+# The entrypoint copies them to public/downloads
+COPY --from=agent-builder /src/bin/ ./agents/
+RUN node scripts/write-agent-manifest.mjs agents "$(cat agents/VERSION)" docker "$(cat agents/GOVERSION)"
 
 EXPOSE 3000
 

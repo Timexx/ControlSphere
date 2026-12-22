@@ -95,3 +95,37 @@ jobs:
       # shellcheck is preinstalled on ubuntu runners
       - name: ShellCheck (errors only)
         run: git ls-files -z '*.sh' | xargs -0 -r shellcheck --severity=error
+
+  docker:
+    name: Docker quick start
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Start as described in the README
+        run: docker compose up -d --build
+
+      - name: Server answers
+        run: curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://localhost:3000/api/auth/status
+
+      - name: Add this machine
+        run: curl -fsSL http://localhost:3000/install-agent.sh | sudo bash
+
+      - name: Machine is online
+        run: |
+          for _ in $(seq 30); do
+            state=$(docker compose exec -T postgres psql -U maintainer -Atc 'SELECT status FROM "Machine"')
+            if [ "$state" = online ]; then echo "$state"; exit 0; fi
+            sleep 2
+          done
+          echo "Machine: ${state:-none}"
+          exit 1
+
+      - name: Logs
+        if: failure()
+        run: |
+          docker compose logs --tail 100
+          sudo journalctl -u maintainer-agent --no-pager -n 50

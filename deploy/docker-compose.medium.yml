@@ -69,7 +69,6 @@ services:
       DB_CONNECTION_LIMIT: 50
     volumes:
       - secrets_data:/app/.secrets
-      - agent_downloads:/app/public/downloads
     depends_on:
       init-secrets:
         condition: service_completed_successfully
@@ -86,4 +85,3 @@ services:
 volumes:
   postgres_data:
   secrets_data:
-  agent_downloads:

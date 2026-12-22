@@ -108,7 +108,7 @@ cleanup() {
 trap cleanup EXIT
 
 ok "============================================"
-ok "  Maintainer Agent Installation"
+ok "  ControlSphere Agent Installation"
 ok "============================================"
 echo ""
 
@@ -118,7 +118,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 if [ -z "$EXPECTED_VERSION" ]; then
-  fail "Agent-Binaries fehlen auf dem Server: dort scripts/deploy.sh bzw. server/scripts/build-agents-if-needed.sh ausfuehren"
+  fail "The server offers no agent. Build it there with server/scripts/build-agents-if-needed.sh, or update the Docker image"
 fi
 
 ARCH=$(uname -m)
@@ -139,7 +139,7 @@ case "$ARCH" in
 esac
 
 if [ -z "$EXPECTED_SHA" ] || [ -z "$EXPECTED_SIZE" ]; then
-  fail "Agent-Binaries fehlen auf dem Server (linux-$DL_ARCH): dort scripts/deploy.sh bzw. server/scripts/build-agents-if-needed.sh ausfuehren"
+  fail "The server offers no agent (linux-$DL_ARCH). Build it there with server/scripts/build-agents-if-needed.sh, or update the Docker image"
 fi
 
 if command -v sha256sum >/dev/null 2>&1; then
@@ -159,11 +159,11 @@ warn "Downloading agent $EXPECTED_VERSION (linux-$DL_ARCH) from $DOWNLOAD_URL"
 rm -f "$TMP"
 if command -v curl >/dev/null 2>&1; then
   if ! curl -fsSL -o "$TMP" "$DOWNLOAD_URL" </dev/null; then
-    fail "Download failed. Agent-Binaries fehlen auf dem Server: dort scripts/deploy.sh bzw. server/scripts/build-agents-if-needed.sh ausfuehren"
+    fail "Download failed. The server offers no agent. Build it there with server/scripts/build-agents-if-needed.sh, or update the Docker image"
   fi
 elif command -v wget >/dev/null 2>&1; then
   if ! wget -q -O "$TMP" "$DOWNLOAD_URL" </dev/null; then
-    fail "Download failed. Agent-Binaries fehlen auf dem Server: dort scripts/deploy.sh bzw. server/scripts/build-agents-if-needed.sh ausfuehren"
+    fail "Download failed. The server offers no agent. Build it there with server/scripts/build-agents-if-needed.sh, or update the Docker image"
   fi
 else
   fail "Neither curl nor wget found"

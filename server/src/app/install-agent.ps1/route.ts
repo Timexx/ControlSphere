@@ -81,7 +81,7 @@ $BaseUrl   = "${baseUrl}"
 $DefaultWsUrl = "${defaultWsUrl}"
 
 Write-Host "============================================" -ForegroundColor Green
-Write-Host "  Maintainer Agent Installation (Windows)"   -ForegroundColor Green
+Write-Host "  ControlSphere Agent Installation (Windows)"   -ForegroundColor Green
 Write-Host "============================================" -ForegroundColor Green
 Write-Host ""
 
@@ -105,13 +105,13 @@ function Fail-Install([string]$Message) {
 
 # ---------- 1. manifest present? architecture ----------
 if (-not $ExpectedVersion) {
-    Fail-Install "Agent-Binaries fehlen auf dem Server: dort scripts/deploy.sh bzw. server/scripts/build-agents-if-needed.sh ausfuehren"
+    Fail-Install "The server offers no agent. Build it there with server/scripts/build-agents-if-needed.sh, or update the Docker image"
 }
 
 $arch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [System.Runtime.InteropServices.Architecture]::Arm64) { "arm64" } else { "amd64" }
 if ($arch -eq "arm64") { $ExpectedSha = $ShaArm64; $ExpectedSize = $SizeArm64 } else { $ExpectedSha = $ShaAmd64; $ExpectedSize = $SizeAmd64 }
 if (-not $ExpectedSha -or -not $ExpectedSize) {
-    Fail-Install "Agent-Binaries fehlen auf dem Server (windows-$arch): dort scripts/deploy.sh bzw. server/scripts/build-agents-if-needed.sh ausfuehren"
+    Fail-Install "The server offers no agent (windows-$arch). Build it there with server/scripts/build-agents-if-needed.sh, or update the Docker image"
 }
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
@@ -133,7 +133,7 @@ try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     Invoke-WebRequest -Uri $downloadUrl -OutFile $TmpPath -UseBasicParsing -ErrorAction Stop
 } catch {
-    Fail-Install "Download failed: $_. Agent-Binaries fehlen auf dem Server: dort scripts/deploy.sh bzw. server/scripts/build-agents-if-needed.sh ausfuehren"
+    Fail-Install "Download failed: $_. The server offers no agent. Build it there with server/scripts/build-agents-if-needed.sh, or update the Docker image"
 }
 
 # ---------- 3. verify the download ----------

@@ -54,7 +54,8 @@ if [ -n "$(git -C "$REPO_ROOT" status --porcelain -- agent)" ]; then
   SOURCE_TREE="dirty-$DIRTY_HASH"
 fi
 
-VERSION="${AGENT_VERSION:-$(git -C "$REPO_ROOT" describe --tags --always)}"
+# Named after the last change of the agent, not after the newest commit of the server
+VERSION="${AGENT_VERSION:-$(git -C "$REPO_ROOT" describe --tags --always "$(git -C "$REPO_ROOT" log -1 --format=%H -- agent)")}"
 if [ "$DIRTY" = true ]; then
   VERSION="$VERSION-dirty"
 fi
@@ -126,8 +127,6 @@ TARGETS=(
   "windows amd64 maintainer-agent-windows-amd64.exe"
   "windows arm64 maintainer-agent-windows-arm64.exe"
 )
-ENTRIES_FILE="$TMP_DIR/entries.txt"
-: > "$ENTRIES_FILE"
 
 for t in "${TARGETS[@]}"; do
   read -r goos goarch file <<< "$t"
@@ -135,27 +134,12 @@ for t in "${TARGETS[@]}"; do
   ( cd "$AGENT_DIR" && \
     CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
     "$GO_BIN" build -trimpath -ldflags "-s -w -X main.Version=$VERSION ${AGENT_LDFLAGS_EXTRA:-}" -o "$TMP_DIR/$file" . )
-  sha="$(sha256sum "$TMP_DIR/$file" | cut -d' ' -f1)"
-  size="$(stat -c %s "$TMP_DIR/$file")"
-  printf '%s-%s %s %s %s\n' "$goos" "$goarch" "$file" "$sha" "$size" >> "$ENTRIES_FILE"
 done
 
 # Compatibility copy for old install scripts (= linux-amd64)
 cp "$TMP_DIR/maintainer-agent-linux-amd64" "$TMP_DIR/maintainer-agent"
 
-BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-node -e '
-  const fs = require("fs");
-  const [entries, out, version, tree, builtAt, goVersion] = process.argv.slice(1);
-  const binaries = {};
-  for (const line of fs.readFileSync(entries, "utf8").split("\n")) {
-    if (!line.trim()) continue;
-    const [key, file, sha256, size] = line.split(" ");
-    binaries[key] = { file, sha256, size: Number(size) };
-  }
-  const m = { version, sourceTree: tree, builtAt, goVersion, binaries };
-  fs.writeFileSync(out, JSON.stringify(m, null, 2) + "\n");
-' "$ENTRIES_FILE" "$TMP_DIR/manifest.json" "$VERSION" "$SOURCE_TREE" "$BUILT_AT" "$GO_VERSION"
+node "$SCRIPT_DIR/write-agent-manifest.mjs" "$TMP_DIR" "$VERSION" "$SOURCE_TREE" "$GO_VERSION"
 
 # ---- all builds succeeded: publish atomically ---------------------------------
 for t in "${TARGETS[@]}"; do

@@ -44,12 +44,11 @@ if [ -z "$DATABASE_URL" ]; then
   echo "[secrets] DATABASE_URL built from auto-generated credentials (pool=${_pool})."
 fi
 
-# -- Build agent binaries if missing (for native deployments) ------------
-# Non-fatal: in the Docker image there is no git/go toolchain; binaries are
-# copied in at image build time.
-if [ -f "/app/scripts/build-agents-if-needed.sh" ] && command -v bash >/dev/null 2>&1; then
-  bash /app/scripts/build-agents-if-needed.sh || echo "[agent-build] skipped (not buildable here)"
-fi
+# -- Offer the agents of this image ----------------------------------------
+# Not in place already: older compose files mount a volume over this directory,
+# which would keep the agents of the first installation for ever.
+mkdir -p /app/public/downloads
+cp -f /app/agents/* /app/public/downloads/
 
 # -- Run Prisma migrations ------------------------------------------------
 echo "Running Prisma migrations..."
