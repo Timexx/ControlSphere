@@ -13,6 +13,13 @@ describe('logo', () => {
     expect(logoAttachment.content.subarray(1, 4).toString()).toBe('PNG')
   })
 
+  it('keeps its size where width and height are ignored', () => {
+    const png = logoAttachment.content
+    const at = png.indexOf('pHYs') + 4
+    const pointsWide = png.readUInt32BE(16) / (png.readUInt32BE(at) * 0.0254) * 72
+    expect(Math.round(pointsWide)).toBe(28)
+  })
+
   it('is the same drawing in the app and in the browser tab', () => {
     const app = PATH.exec(readFileSync('src/components/ui/BrandMark.tsx', 'utf8'))?.[1]
     expect(app).toBeTruthy()

@@ -306,7 +306,7 @@ const de: EmailStrings = {
     heading: ['Es funktioniert.', 'ControlSphere kann dich jetzt erreichen.'],
     text: 'Dringendes kommt sofort, alles andere gesammelt im Bericht. Was wohin gehört, stellst du unter System ein.',
     button: 'Benachrichtigungen einstellen',
-    footer: 'Ausgelöst über „Test senden“.',
+    footer: 'Ausgelöst über „Testmail senden“.',
   },
 }
 
@@ -461,7 +461,7 @@ const en: EmailStrings = {
     heading: ['It works.', 'ControlSphere can now reach you.'],
     text: 'Urgent things arrive immediately, everything else is collected in the report. You decide which is which under System.',
     button: 'Set up notifications',
-    footer: 'Triggered via “Send test”.',
+    footer: 'Triggered via “Send test mail”.',
   },
 }
 
